@@ -1261,7 +1261,13 @@ class ProductionTab:
         if project_root is not None:
             output_dir = project_root / "saida"
         output_dir.mkdir(parents=True, exist_ok=True)
-        default_name = f"{self.media_path.stem}-{datetime.now():%Y%m%d-%H%M%S}.srt"
+        # No projeto, o nome canonico e lyrics.srt: e o que o Editor de cues
+        # e o lote usam. Fora de projeto, mantem o nome com data/hora.
+        default_name = (
+            "lyrics.srt"
+            if project_root is not None
+            else f"{self.media_path.stem}-{datetime.now():%Y%m%d-%H%M%S}.srt"
+        )
         output = filedialog.asksaveasfilename(
             title=t("save_title"),
             initialdir=str(output_dir),
@@ -1467,7 +1473,31 @@ class ProductionTab:
         self._append_log(str(payload))
 
     def _on_complete(self, payload) -> None:
+        from shutil import copy2
+
         self.last_output = Path(payload)
+        # Encadeia o fluxo: o SRT gerado vira o SRT aberto no Editor de cues
+        # e, se ainda nao existir, tambem o canonico do projeto.
+        if self.last_output.suffix.lower() == ".srt":
+            project_root = self.app.project_root_for(self.media_path) \
+                if self.media_path else None
+            if project_root is not None:
+                canonical = Path(project_root) / "saida" / "lyrics.srt"
+                try:
+                    canonical.parent.mkdir(parents=True, exist_ok=True)
+                    if (
+                        self.last_output.resolve() != canonical.resolve()
+                        and not canonical.is_file()
+                    ):
+                        copy2(self.last_output, canonical)
+                except OSError:
+                    pass
+            cue_tab = getattr(self.app, "cue_editor_tab", None)
+            if cue_tab is not None:
+                try:
+                    cue_tab.restore_state({"srt": str(self.last_output), "selected": []})
+                except Exception:
+                    pass
         self.set_status(f"{t('done')}  {self.last_output}")
         self._finish_job(show_folder=True)
 

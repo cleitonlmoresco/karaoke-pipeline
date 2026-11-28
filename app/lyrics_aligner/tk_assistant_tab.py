@@ -119,6 +119,17 @@ class AssistantTab:
                 lyrics = ""
             if lyrics:
                 return lyrics
+        # A letra carregada na aba Producao e a fonte mais natural; leitura
+        # feita aqui na thread da GUI, sem variavel de worker.
+        production = getattr(self.app, "production_tab", None)
+        widget = getattr(production, "lyrics", None) if production else None
+        if widget is not None:
+            try:
+                text = widget.get("1.0", "end-1c").strip()
+            except Exception:
+                text = ""
+            if text:
+                return text
         cues_getter = getattr(self.app, "cues", None)
         if callable(cues_getter):
             try:
