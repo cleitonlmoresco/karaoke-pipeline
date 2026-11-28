@@ -388,9 +388,13 @@ def make_style(
         lines_per_slide=int(k.get("lines_per_slide", 0)),
         transition=str(k.get("transition", "scroll")),
         transition_ms=int(k.get("transition_ms", 600)),
+        entry_lead_ms=int(k.get("entry_lead_ms") or 200),
         scroll_pause_seconds=float(k.get("scroll_pause_seconds", 2.5)),
         active_font_size=int(k.get("active_font_size", 0)),
         stanza_boundaries=boundaries,
+        smooth_fill=(
+            bool(k.get("smooth_fill")) if k.get("smooth_fill") is not None else True
+        ),
     )
 
 
