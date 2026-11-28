@@ -98,6 +98,7 @@ class CueEditorTab:
         # Audio buffer stays alive while winsound plays asynchronously.  It is
         # released by a GUI-thread timer sized to the total duration + margin.
         self._playing_audio: bytes = b""
+        self._playing_file: str | None = None
         self._clear_timer: str | None = None
         self._play_gen = 0
         self._realign_gen = 0
@@ -422,6 +423,7 @@ class CueEditorTab:
         except Exception:
             pass
         self._clear_timer = None
+        self._cleanup_playing_file()
 
     def _selected_indices(self) -> list[int]:
         """Validated, sorted, de-duplicated 0-based indices from the selection."""
@@ -1153,8 +1155,43 @@ class CueEditorTab:
             self._playing_audio = b""
             self._set_status(t("audio_extract_failed"), "red")
             return
-        winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
-        self._playing_audio = wav_bytes
+        # File-first: SND_MEMORY|SND_ASYNC is silently unreliable with some
+        # drivers.  A hidden WAV in %TEMP% plays through the same API without
+        # opening any window; the file is removed when playback ends/stops.
+        import tempfile
+        target = Path(tempfile.gettempdir()) / f"vilm_cues_{os.getpid()}_{gen}.wav"
+        played = False
+        error: Exception | None = None
+        try:
+            target.write_bytes(wav_bytes)
+            winsound.PlaySound(
+                str(target), winsound.SND_FILENAME | winsound.SND_ASYNC
+            )
+            self._playing_file = str(target)
+            self._playing_audio = b""
+            played = True
+        except Exception as exc:
+            error = exc
+        if not played:
+            try:
+                winsound.PlaySound(
+                    wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC
+                )
+                self._playing_audio = wav_bytes
+                self._playing_file = None
+                played = True
+            except Exception as exc:
+                error = exc
+            finally:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if not played:
+            message = t("playback_failed", exc=error)
+            self._set_status(message, "red")
+            self._log(message)
+            return
         message = t("playing_cues_internal", n=count)
         if media_name:
             message = f"{message} — {media_name}"
@@ -1172,12 +1209,22 @@ class CueEditorTab:
             delay_ms, lambda g=gen: self._playback_finished(g)
         )
 
+    def _cleanup_playing_file(self) -> None:
+        target = self._playing_file
+        self._playing_file = None
+        if target:
+            try:
+                Path(target).unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _playback_finished(self, gen: int | None = None) -> None:
         """Release the retained WAV bytes once playback should be over."""
         if gen is not None and gen != self._play_gen:
             return
         self._clear_timer = None
         self._playing_audio = b""
+        self._cleanup_playing_file()
         self._set_status(t("stopped_cue"), "blue")
 
     def _stop_cue(self, *, silent: bool = False) -> None:
@@ -1205,6 +1252,7 @@ class CueEditorTab:
                 pass
             self._clear_timer = None
         self._playing_audio = b""
+        self._cleanup_playing_file()
         if not silent:
             self._set_status(t("stopped_cue"), "blue")
 
