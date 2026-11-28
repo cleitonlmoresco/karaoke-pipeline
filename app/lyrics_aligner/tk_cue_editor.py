@@ -649,16 +649,60 @@ class CueEditorTab:
             self._set_status(t("cue_deleted"), "green")
 
     def _insert_cue(self) -> None:
+        """Insere o cue na posicao cronologica (nao apenas no fim)."""
         try:
             start = parse_timecode(self.v_start.get() or "0")
             end = parse_timecode(self.v_end.get() or "1")
             text = self.v_text.get().strip() or t("new_line")
+
+            # Conveniencia: cue selecionado e campos ainda com os tempos dele
+            # => o novo cue ocupa o espaco logo depois do selecionado.
+            indices = self._selected_indices()
+            if indices:
+                selected = self.cues[indices[0]]
+                same_times = (
+                    abs(start - selected.start) <= 0.005
+                    and abs(end - selected.end) <= 0.005
+                )
+                if same_times:
+                    start = selected.end + 0.01
+                    following = (
+                        self.cues[indices[0] + 1]
+                        if indices[0] + 1 < len(self.cues)
+                        else None
+                    )
+                    if following is not None and following.start - start >= 1.0:
+                        end = following.start - 0.01
+                    else:
+                        end = start + max(1.0, selected.end - selected.start)
+                    if text == selected.text.strip():
+                        text = t("new_line")
+                    self.v_start.set(format_timecode(start))
+                    self.v_end.set(format_timecode(end))
+                    self.v_text.set(text)
+
             if end <= start:
                 self._set_status(t("cue_invalid_time"), "red")
                 return
+            insert_at = next(
+                (i for i, cue in enumerate(self.cues) if cue.start > start),
+                len(self.cues),
+            )
+            previous = self.cues[insert_at - 1] if insert_at > 0 else None
+            following = self.cues[insert_at] if insert_at < len(self.cues) else None
+            if (
+                previous is not None
+                and start < previous.end - 0.005
+            ) or (
+                following is not None
+                and end > following.start + 0.005
+            ):
+                self._set_status(t("cue_overlap"), "red")
+                return
             self._push_undo()
-            self.cues.append(Cue(text=text, start=start, end=end))
+            self.cues.insert(insert_at, Cue(text=text, start=start, end=end))
             self._refresh()
+            self._select_existing([insert_at], fallback=insert_at)
             self._autosave()
             self._set_status(t("cue_inserted"), "green")
         except Exception as exc:
