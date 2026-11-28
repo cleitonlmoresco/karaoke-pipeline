@@ -28,6 +28,8 @@ from weakref import WeakSet
 
 from PIL import Image, ImageTk
 
+from .tk_cue_editor import format_timecode, parse_timecode
+
 from .i18n import mark, on_language_changed, t
 from .platform_paths import application_data_root
 
@@ -77,6 +79,11 @@ class SceneTab:
         self.scene_project_dir: Path | None = None
         self._scene_ready = False
         self._language_widgets: list[tuple[object, str]] = []
+        # Estado inicial antes dos widgets (o Spinbox de transicao le isto).
+        self.scene = {
+            "version": 1, "width": 1920, "height": 1080,
+            "transition_seconds": 0.0, "layers": [],
+        }
         self.build(parent)
         _SCENE_TABS.add(self)
 
@@ -161,6 +168,23 @@ class SceneTab:
                                                     "1080x1920", "1080x1080"}))
         self.format_box.pack(side=RIGHT)
         self.format_box.bind("<<ComboboxSelected>>", self._scene_format_changed)
+
+        generate_row = ttk.Frame(scene_frame)
+        generate_row.pack(fill=X, pady=(6, 0))
+        self._button(
+            generate_row, "scene_generate_button", self._scene_generate
+        ).pack(side=LEFT)
+        ttk.Label(
+            generate_row, text=t("scene_transition_label")
+        ).pack(side=LEFT, padx=(16, 4))
+        self.scene_transition_var = StringVar(
+            value=str(self.scene.get("transition_seconds", 0) or 0)
+        )
+        ttk.Spinbox(
+            generate_row, from_=0.0, to=5.0, increment=0.1, width=5,
+            textvariable=self.scene_transition_var,
+            command=self._scene_transition_changed,
+        ).pack(side=LEFT)
 
         stage = ttk.Frame(scene_frame); stage.pack(fill=X, pady=(6, 0))
         self.scene_canvas = Canvas(stage, width=round(480 * factor),
@@ -325,6 +349,13 @@ class SceneTab:
             pass
 
     def _scene_redraw(self, *, autosave: bool = True) -> None:
+        if hasattr(self, "scene_transition_var"):
+            try:
+                value = float(self.scene.get("transition_seconds", 0) or 0)
+                if abs(float(self.scene_transition_var.get()) - value) > 1e-9:
+                    self.scene_transition_var.set(f"{value:g}")
+            except (TypeError, ValueError):
+                self.scene_transition_var.set("0")
         c = self.scene_canvas
         cw, ch, sx, sy = self._scene_view()  # coordenadas BASE
         f = self._factor()
@@ -401,6 +432,15 @@ class SceneTab:
                                end * self.timeline_px * f, y + 11 * f,
                                fill=color, outline="", tags=f"bar{index}")
 
+    def _scene_transition_changed(self, _event=None) -> None:
+        try:
+            value = max(0.0, min(5.0, float(self.scene_transition_var.get())))
+        except (TypeError, ValueError):
+            value = 0.0
+        self.scene["transition_seconds"] = value
+        self.scene_transition_var.set(f"{value:g}")
+        self._scene_redraw()
+
     def _scene_format_changed(self, _event=None) -> None:
         from .scene import preset_size
         width, height, margin = preset_size(self.format_var.get())
@@ -419,7 +459,10 @@ class SceneTab:
         self.selected_layer = int(selection[0])
         layer = self.scene["layers"][self.selected_layer]
         for key in self.pvars:
-            self.pvars[key].set(str(layer.get(key, "")))
+            if key in ("start", "end"):
+                self.pvars[key].set(format_timecode(layer.get(key) or 0))
+            else:
+                self.pvars[key].set(str(layer.get(key, "")))
         self._scene_redraw()
 
     def _scene_apply_props(self) -> None:
@@ -427,7 +470,7 @@ class SceneTab:
             return
         self._scene_push()
         layer = self.scene["layers"][self.selected_layer]
-        for key in ("x", "y", "w", "h", "start", "fade_in", "fade_out", "font_size"):
+        for key in ("x", "y", "w", "h", "fade_in", "fade_out", "font_size"):
             try:
                 value = float(self.pvars[key].get())
                 if key in ("x", "y", "w", "h"):
@@ -436,7 +479,11 @@ class SceneTab:
             except ValueError:
                 pass
         try:
-            layer["end"] = float(self.pvars["end"].get())
+            layer["start"] = parse_timecode(self.pvars["start"].get())
+        except ValueError:
+            pass
+        try:
+            layer["end"] = parse_timecode(self.pvars["end"].get())
         except ValueError:
             layer["end"] = None
         layer["text"] = self.pvars["text"].get()
@@ -546,6 +593,29 @@ class SceneTab:
             self._scene_redraw()
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
+
+    def _scene_generate(self) -> None:
+        """Salva a cena e dispara o lote da Producao com a midia do projeto."""
+        self._scene_autosave()
+        ensure = getattr(self.app, "_ensure_production", None)
+        production = ensure() if callable(ensure) else getattr(
+            self.app, "production_tab", None
+        )
+        if production is None:
+            return
+        active = getattr(self.app, "project_context", None)
+        active_dir = getattr(active, "active_dir", None)
+        if production.media_path is None and active_dir is not None:
+            try:
+                production.load_project_defaults(active_dir)
+            except Exception:
+                pass
+        if production.media_path is None:
+            messagebox.showinfo(t("app_title"), t("need_media"))
+            return
+        if production.batch_list.size() == 0:
+            production.batch_list.insert(END, str(production.media_path))
+        production._generate_batch()
 
     def _scene_save(self) -> None:
         path = filedialog.asksaveasfilename(defaultextension=".json",

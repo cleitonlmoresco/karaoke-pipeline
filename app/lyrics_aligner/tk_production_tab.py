@@ -312,6 +312,12 @@ class ProductionTab:
         self.load_button = self._button(parent, "load", self._load_lyrics)
         self.load_button.pack(anchor="e", pady=(5, 0))
 
+        self.generation_hint = self._label(
+            parent, "generation_only_hint", style="Hint.TLabel",
+            wraplength=round(900 * factor),
+        )
+        self._wrap_widgets.append(self.generation_hint)
+        self.generation_hint.pack(anchor="w", pady=(2, 0))
         options = ttk.Frame(parent)
         options.pack(fill=X, pady=(12, 0))
         self.mode_label = self._label(options, "mode", style="Section.TLabel")
@@ -379,22 +385,18 @@ class ProductionTab:
         batch = ttk.LabelFrame(parent, text=t("batch_title"), padding=8)
         self._register_text(batch, "batch_title")
         batch.pack(fill=X, pady=(10, 0))
-        top = ttk.Frame(batch)
-        top.pack(fill=X)
-        self._label(top, "intro_label").pack(side=LEFT)
-        self.intro_seconds = StringVar(value="4")
-        ttk.Spinbox(top, from_=0, to=10, width=5,
-                    textvariable=self.intro_seconds).pack(side=LEFT, padx=(4, 14))
-        self._label(top, "final_logo").pack(side=LEFT)
+        # Intro, logo final, fundo e transicao de video agora sao feitos na
+        # aba Cena (camadas + transicao entre cenas).
+        self.intro_seconds = StringVar(value="0")
         self.logo_var = StringVar()
-        ttk.Entry(top, textvariable=self.logo_var, width=36).pack(side=LEFT, padx=4)
-        ttk.Button(top, text="…", width=3,
-                   command=self._browse_logo).pack(side=LEFT)
-        self._label(top, "background_label").pack(side=LEFT, padx=(14, 0))
         self.bg_var = StringVar()
-        ttk.Entry(top, textvariable=self.bg_var, width=22).pack(side=LEFT, padx=4)
-        ttk.Button(top, text="…", width=3,
-                   command=self._browse_bg).pack(side=LEFT)
+        self.transition_var = StringVar(value="")
+        hint = self._label(
+            batch, "scene_handles_images_hint", style="Hint.TLabel",
+            wraplength=round(900 * factor),
+        )
+        self._wrap_widgets.append(hint)
+        hint.pack(anchor="w", pady=(0, 6))
 
         name_row = ttk.Frame(batch)
         name_row.pack(fill=X, pady=(6, 0))
@@ -402,12 +404,6 @@ class ProductionTab:
         self.name_var = StringVar(value="{pasta}")
         ttk.Entry(name_row, textvariable=self.name_var, width=44).pack(side=LEFT, padx=4)
         self._label(name_row, "folder_hint", style="Hint.TLabel").pack(side=LEFT)
-        self.transition_var = StringVar(value="")
-        ttk.Combobox(name_row, state="readonly", width=12,
-                     textvariable=self.transition_var,
-                     values=["", "fade", "dissolve", "wipeleft", "slideright",
-                             "smoothup"]).pack(side=RIGHT)
-        self._label(name_row, "transition_label").pack(side=RIGHT, padx=(8, 2))
 
         mid = ttk.Frame(batch)
         mid.pack(fill=X, pady=(8, 0))
@@ -715,6 +711,11 @@ class ProductionTab:
         if self.worker and self.worker.is_alive():
             return
         items = list(self.batch_list.get(0, END))
+        if not items and self.media_path is not None and self.media_path.is_file():
+            # Conveniencia: a midia ja carregada entra no lote sozinha.
+            self.batch_list.insert(END, str(self.media_path))
+            items = [str(self.media_path)]
+            self._schedule_workspace_save()
         if not items:
             messagebox.showinfo(APP_NAME, t("need_media"))
             return
@@ -724,9 +725,6 @@ class ProductionTab:
         # Snapshot imutavel capturado NA thread principal: a thread do lote
         # nunca deve ler StringVar/Widgets do Tk.
         snapshot = {
-            "bg": self.bg_var.get(),
-            "logo": self.logo_var.get(),
-            "transition": self.transition_var.get(),
             "name_template": self.name_var.get(),
             "profile": self.active_profile,
             "scene": self.app.scene_snapshot(),
@@ -743,9 +741,6 @@ class ProductionTab:
         env = os.environ.copy()
         env["PYTHONPATH"] = str(VILM_APP_PATH)
         env["PYTHONIOENCODING"] = "utf-8"
-        bg_value = snapshot["bg"].strip()
-        logo_value = snapshot["logo"].strip()
-        transition = snapshot["transition"]
         name_template = snapshot["name_template"]
         playback_value = snapshot.get("playback")
         selected_playback: Path | None = None
@@ -779,16 +774,6 @@ class ProductionTab:
                         )
                         continue
                     entries = list(folder.iterdir())
-                    images = [
-                        p for p in entries
-                        if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
-                    ]
-                    title = next(
-                        (p for p in images if "FUNDO" not in p.name.upper()), None
-                    )
-                    bg = Path(bg_value) if bg_value else next(
-                        (p for p in images if "FUNDO" in p.name.upper()), None
-                    )
                     # Revalida o playback escolhido por item: o arquivo pode
                     # ter sido removido depois do snapshot.  Nesse caso cai
                     # para a deteccao automatica PLAYBACK da pasta.
@@ -810,7 +795,6 @@ class ProductionTab:
                             playback_duplicate = False
                     if playback_duplicate:
                         playback = None
-                    logo = Path(logo_value) if logo_value else None
                     saida = folder / "saida"
                     saida.mkdir(parents=True, exist_ok=True)
                     output = saida / (
@@ -838,17 +822,8 @@ class ProductionTab:
                     edited_srt = folder / "saida" / "lyrics.srt"
                     if edited_srt.is_file() and edited_srt.stat().st_size > 0:
                         cmd += ["--srt", str(edited_srt)]
-                    if title:
-                        cmd += ["--title-image", str(title)]
-                    if bg and bg.is_file():
-                        cmd += ["--background", str(bg)]
-                    if logo and logo.is_file():
-                        cmd += ["--logo", str(logo)]
                     if playback:
                         cmd += ["--playback", str(playback)]
-                    if transition:
-                        cmd += ["--transition", transition,
-                                "--transition-duration", "0.4"]
                     if has_scene:
                         from .scene import save_scene
                         scene_file = work / "scene.json"
@@ -1008,9 +983,6 @@ class ProductionTab:
             "range_end": float(self.range_end),
             "batch": [str(item) for item in self.batch_list.get(0, END)],
             "selected_batch": self.selected_batch_item(),
-            "bg": self.bg_var.get(),
-            "logo": self.logo_var.get(),
-            "transition": self.transition_var.get(),
             "name_template": self.name_var.get(),
         }
 
@@ -1018,9 +990,6 @@ class ProductionTab:
         """Reaplica o estado salvo; ignora caminhos que nao existem mais."""
         if not isinstance(state, dict):
             return
-        self.bg_var.set(str(state.get("bg") or ""))
-        self.logo_var.set(str(state.get("logo") or ""))
-        self.transition_var.set(str(state.get("transition") or ""))
         name_template = str(state.get("name_template") or "")
         if name_template:
             self.name_var.set(name_template)

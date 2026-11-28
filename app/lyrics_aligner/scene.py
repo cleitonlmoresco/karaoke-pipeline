@@ -16,7 +16,13 @@ from .subtitles import ass_color, format_ass_timestamp
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 FFMPEG = TOOLS / "ffmpeg.exe" if (TOOLS / "ffmpeg.exe").is_file() else "ffmpeg"
 
-EMPTY_SCENE: dict[str, Any] = {"version": 1, "width": 1920, "height": 1080, "layers": []}
+EMPTY_SCENE: dict[str, Any] = {
+    "version": 1,
+    "width": 1920,
+    "height": 1080,
+    "transition_seconds": 0.0,
+    "layers": [],
+}
 
 # Presets: (largura, altura, margem de area segura em % da menor dimensao)
 RESOLUTION_PRESETS: dict[str, tuple[int, int, float]] = {
@@ -191,6 +197,32 @@ def compile_scene(*, scene: dict, video: Path, output: Path, work: Path,
     fps = max(1, int(fps))
     layers = [l for l in scene.get("layers", []) if l.get("type") == "image"]
     text_layers = [l for l in scene.get("layers", []) if l.get("type") == "text"]
+    try:
+        transition = max(0.0, min(5.0, float(scene.get("transition_seconds", 0) or 0)))
+    except (TypeError, ValueError):
+        transition = 0.0
+
+    def _full_frame(layer: dict) -> bool:
+        try:
+            x = float(layer.get("x", 0)); y = float(layer.get("y", 0))
+            lw = float(layer.get("w", width)); lh = float(layer.get("h", height))
+        except (TypeError, ValueError):
+            return False
+        return (
+            abs(x) <= 1 and abs(y) <= 1
+            and lw >= width * 0.98 and lh >= height * 0.98
+        )
+
+    ordered = sorted(
+        range(len(layers)),
+        key=lambda i: float(layers[i].get("start", 0)),
+    )
+    next_start: dict[int, float | None] = {}
+    for pos, item in enumerate(ordered):
+        if pos + 1 < len(ordered):
+            next_start[item] = float(layers[ordered[pos + 1]].get("start", 0))
+        else:
+            next_start[item] = None
 
     command: list[str] = [str(FFMPEG), "-y", "-loglevel", "error", "-i", str(video)]
     inputs = 1
@@ -209,7 +241,15 @@ def compile_scene(*, scene: dict, video: Path, output: Path, work: Path,
     for index, layer in enumerate(layers, 1):
         start = float(layer.get("start", 0))
         end = float(layer.get("end") or (start + 5.0))
-        duration = max(0.1, end - start)
+        effective_end = end
+        full_frame = _full_frame(layer)
+        if transition > 0 and full_frame:
+            following = next_start.get(index - 1)
+            if following is not None and following <= end + transition:
+                # Crossfade: mantem a cena anterior viva enquanto a proxima
+                # entra com fade-in por cima dela.
+                effective_end = max(effective_end, following + transition)
+        duration = max(0.1, effective_end - start)
         # A imagem entra como fonte contínua; o tempo de exibicao e controlado
         # pelo overlay/enable. Isso evita deslocar a linha do tempo do video.
         image_path = Path(str(layer["file"]))
@@ -232,18 +272,25 @@ def compile_scene(*, scene: dict, video: Path, output: Path, work: Path,
                 image_path, work / f"fx_{index}.png", fx,
                 cache_dir=(work / ".fx-cache").resolve(),
             )
-        command += ["-loop", "1", "-framerate", "1", "-t", f"{end:.3f}",
+        command += ["-loop", "1", "-framerate", "1", "-t", f"{effective_end:.3f}",
                     "-i", str(image_path)]
         label = f"[img{index}]"
         w = int(layer.get("w", width)); h = int(layer.get("h", height))
         chain = [f"[{inputs}:v]scale={w}:{h}:force_original_aspect_ratio=decrease",
                  f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x00000000", "setsar=1", "format=rgba"]
-        fade_in = float(layer.get("fade_in", 0))
-        fade_out = float(layer.get("fade_out", 0))
+        fade_in = float(layer.get("fade_in", 0) or 0)
+        fade_out = float(layer.get("fade_out", 0) or 0)
+        if transition > 0 and full_frame:
+            # A transicao global tem prioridade sobre o fade individual curto.
+            fade_in = max(fade_in, transition)
+            fade_out = max(fade_out, transition)
         if fade_in:
             chain.append(f"fade=t=in:st={start:.3f}:d={fade_in}:alpha=1")
         if fade_out:
-            chain.append(f"fade=t=out:st={max(0, end - fade_out):.3f}:d={fade_out}:alpha=1")
+            chain.append(
+                f"fade=t=out:st={max(0, effective_end - fade_out):.3f}:"
+                f"d={fade_out}:alpha=1"
+            )
         if layer.get("ken_burns"):
             chain.append(f"zoompan=z='min(zoom+0.0015,1.12)':d=1:s={w}x{h}:fps={fps}")
         chain.append(f"fps={fps}")
@@ -252,7 +299,7 @@ def compile_scene(*, scene: dict, video: Path, output: Path, work: Path,
         out = f"[mix{index}]"
         x = int(layer.get("x", 0)); y = int(layer.get("y", 0))
         filters.append(
-            f"{last}[img{index}]overlay={x}:{y}:enable='between(t,{start:.3f},{end:.3f})':"
+            f"{last}[img{index}]overlay={x}:{y}:enable='between(t,{start:.3f},{effective_end:.3f})':"
             f"format=auto:shortest=0{out}"
         )
         last = out

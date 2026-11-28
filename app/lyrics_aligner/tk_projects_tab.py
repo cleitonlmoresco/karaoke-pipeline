@@ -96,6 +96,9 @@ class ProjectsTab:
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        # Duplo-clique/Enter ativa o projeto, igual ao botao Selecionar.
+        self.tree.bind("<Double-1>", lambda _event: self._select())
+        self.tree.bind("<Return>", lambda _event: self._select())
 
         buttons = ttk.Frame(frame)
         buttons.pack(fill=tk.X, padx=4, pady=4)

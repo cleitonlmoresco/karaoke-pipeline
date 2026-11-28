@@ -219,6 +219,21 @@ class VilmTkApp:
     def _build_menu(self) -> None:
         menubar = tk.Menu(self.root)
         file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(
+            label=t("menu_open_project"), command=self._menu_open_project
+        )
+        mark(
+            file_menu, "menu_open_project", kind="menu",
+            index=file_menu.index("end"),
+        )
+        file_menu.add_command(
+            label=t("menu_save_workspace"), command=self._save_workspace
+        )
+        mark(
+            file_menu, "menu_save_workspace", kind="menu",
+            index=file_menu.index("end"),
+        )
+        file_menu.add_separator()
         file_menu.add_command(label=t("menu_exit"), command=self.root.destroy)
         mark(file_menu, "menu_exit", kind="menu", index=file_menu.index("end"))
         menubar.add_cascade(label=t("menu_file"), menu=file_menu)
@@ -244,6 +259,10 @@ class VilmTkApp:
         menubar.add_cascade(label=t("menu_help"), menu=help_menu)
         mark(menubar, "menu_help", kind="menu", index=menubar.index("end"))
         self.root.config(menu=menubar)
+
+    def _menu_open_project(self) -> None:
+        self.notebook.select(self.tab_projects)
+        self._on_tab_changed()
 
     def _open_config(self) -> None:
         from .tk_config_window import ConfigWindow
@@ -484,7 +503,6 @@ class VilmTkApp:
     def _build_eager_tabs(self) -> None:
         from .tk_projects_tab import ProjectsTab
         from .tk_cue_editor import CueEditorTab
-        from .tk_pipeline_tab import PipelineTab
         from .tk_settings_tab import SettingsTab
         from .tk_assistant_tab import AssistantTab
 
@@ -502,8 +520,7 @@ class VilmTkApp:
         # Atalhos/DnD das duas abas continuam instalados neste inner; os
         # widgets seguem descendentes e o canvas nao entra na cadeia de foco.
         self.cue_editor_tab = CueEditorTab(cue_host, self)
-        # Bloco G vive dentro de Legendas, sem midia/letra/align/burn/log/progresso.
-        self.pipeline_tools = PipelineTab(cue_host, self, tools_only=True)
+        # As ferramentas de projeto (Bloco G) agora vivem na Producao.
         self.settings_tab = SettingsTab(
             self.tab_settings, self, self.profiles_path, self.settings_path
         )
@@ -522,6 +539,13 @@ class VilmTkApp:
             self.production_scroll.pack(fill=tk.BOTH, expand=True)
             self.production_tab = ProductionTab(
                 self, self.production_scroll.inner
+            )
+            # Ferramentas de projeto (exportar/importar/staging) pertencem ao
+            # fluxo de producao, nao ao editor de cues.
+            from .tk_pipeline_tab import PipelineTab
+
+            self.pipeline_tools = PipelineTab(
+                self, self.production_scroll.inner, tools_only=True
             )
             self._bind_production_events()
         return self.production_tab

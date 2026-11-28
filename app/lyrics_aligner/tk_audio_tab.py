@@ -75,6 +75,7 @@ class AudioTab:
         self.parent = parent
         self.audio_worker: threading.Thread | None = None
         self.audio_cancel_event = threading.Event()
+        self._audio_pending_playback: Path | None = None
         self._language_widgets: list[tuple[object, str]] = []
         self.build(parent)
         _AUDIO_TABS.add(self)
@@ -288,9 +289,11 @@ class AudioTab:
             collected.append(result.output)
         except JobCancelled:
             # Cancelamento explicito nao e erro: sem messagebox.
+            self._audio_pending_playback = None
             self.app.emit("audio_cancelled", None)
             return
         except Exception as exc:
+            self._audio_pending_playback = None
             collected.append(str(exc))
         self.app.emit("audio_done", "".join(collected)[-4000:])
 
@@ -304,6 +307,21 @@ class AudioTab:
         self.audio_progress.stop()
         self.audio_progress.pack_forget()
         self.audio_cancel_button.pack_forget()
+        pending = self._audio_pending_playback
+        self._audio_pending_playback = None
+        if pending is not None and Path(pending).is_file():
+            try:
+                ensure = getattr(self.app, "_ensure_production", None)
+                production = ensure() if callable(ensure) else getattr(
+                    self.app, "production_tab", None
+                )
+                if production is not None:
+                    production.set_playback(Path(pending))
+                    self._audio_append_log(
+                        f"Playback atualizado: {Path(pending).name}"
+                    )
+            except Exception:
+                pass
         if not self.app.busy_any() and not self.app.production_busy():
             self.app.set_status(t("ready") if status is None else status)
 
@@ -379,7 +397,10 @@ class AudioTab:
             output = media.with_name(media.stem + tail + " - saida.wav")
         return output, media.parent / "trabalho" / "audio"
 
-    def _audio_run(self, args: list[str] | None = None, suffix: str = "audio") -> None:
+    def _audio_run(
+        self, args: list[str] | None = None, suffix: str = "audio",
+        *, adopt_playback: bool = False,
+    ) -> None:
         media = self._audio_path()
         if media is None:
             return
@@ -388,6 +409,7 @@ class AudioTab:
         command = [str(media), "-o", str(output)]
         if work is not None:
             command.extend(("--work", str(work)))
+        self._audio_pending_playback = output if adopt_playback else None
         self._audio_start(self._audio_command([*command, *flags]))
 
     def _audio_analyze(self) -> None:
@@ -402,7 +424,8 @@ class AudioTab:
         self._audio_start(self._audio_command([*command, *flags]))
 
     def _audio_instrumental(self) -> None:
-        self._audio_run(["--mode", "instrumental"], "instrumental")
+        # O instrumental gerado vira o playback da Producao automaticamente.
+        self._audio_run(["--mode", "instrumental"], "instrumental", adopt_playback=True)
 
     def _audio_voice(self, gain: float) -> None:
         fields = self._audio_fields()
