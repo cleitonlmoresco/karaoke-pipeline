@@ -21,6 +21,34 @@ from .tk_tooltip import add_tooltip
 
 # Treeview columns whose captions are language dependent.  "idx" and "conf"
 # stay as stable abbreviations: no existing i18n key covers them and inventing
+def format_timecode(seconds) -> str:
+    """Segundos -> ``mm:ss.cc`` (minutos com duas casas decimais)."""
+    try:
+        total = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return "00:00.00"
+    minutes = int(total // 60)
+    rest = total - minutes * 60
+    if rest >= 59.995:
+        minutes += 1
+        rest = 0.0
+    return f"{minutes:02d}:{rest:05.2f}"
+
+
+def parse_timecode(text) -> float:
+    """Aceita ``68.44``, ``01:08.44`` ou ``1:02:03.5`` e devolve segundos."""
+    raw = str(text or "").strip().replace(",", ".")
+    if not raw:
+        raise ValueError("tempo vazio")
+    parts = raw.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"tempo invalido: {text!r}")
+    total = 0.0
+    for part in parts:
+        total = total * 60 + float(part)
+    return total
+
+
 # new keys is out of scope for this task.
 _HEADING_KEYS = {
     "idx": None,
@@ -555,7 +583,11 @@ class CueEditorTab:
             conf = getattr(cue, "confidence", None)
             conf_str = f"{conf:.2f}" if conf is not None else "-"
             tag = self._conf_tag(cue)
-            self.tree.insert("", "end", iid=str(i), values=(i, f"{cue.start:.2f}", f"{cue.end:.2f}", conf_str, cue.text), tags=(tag,))
+            self.tree.insert(
+                "", "end", iid=str(i),
+                values=(i, format_timecode(cue.start), format_timecode(cue.end), conf_str, cue.text),
+                tags=(tag,),
+            )
 
     def _on_select(self, _event=None) -> None:
         sel = self.tree.selection()
@@ -564,8 +596,8 @@ class CueEditorTab:
         idx = int(sel[0]) - 1 if str(sel[0]).isdigit() else -1
         if 0 <= idx < len(self.cues):
             cue = self.cues[idx]
-            self.v_start.set(f"{cue.start:.2f}")
-            self.v_end.set(f"{cue.end:.2f}")
+            self.v_start.set(format_timecode(cue.start))
+            self.v_end.set(format_timecode(cue.end))
             self.v_text.set(cue.text)
 
     def _apply_edit(self) -> None:
@@ -574,10 +606,13 @@ class CueEditorTab:
             self._set_status(t("select_cue"), "red")
             return
         try:
-            start = float(self.v_start.get())
-            end = float(self.v_end.get())
-        except (TypeError, ValueError) as exc:
-            self._set_status(t("config_error", exc=exc), "red")
+            start = parse_timecode(self.v_start.get())
+            end = parse_timecode(self.v_end.get())
+        except (TypeError, ValueError):
+            self._set_status(
+                t("time_invalid", value=self.v_start.get() or self.v_end.get()),
+                "red",
+            )
             return
         text = self.v_text.get().strip()
         if not text:
@@ -613,8 +648,8 @@ class CueEditorTab:
 
     def _insert_cue(self) -> None:
         try:
-            start = float(self.v_start.get() or "0")
-            end = float(self.v_end.get() or "1")
+            start = parse_timecode(self.v_start.get() or "0")
+            end = parse_timecode(self.v_end.get() or "1")
             text = self.v_text.get().strip() or t("new_line")
             if end <= start:
                 self._set_status(t("cue_invalid_time"), "red")
@@ -927,8 +962,8 @@ class CueEditorTab:
                 self._select_existing(applied, fallback=applied[0])
                 self._autosave()
                 first = resolved[0][1]
-                self.v_start.set(f"{first['start']:.2f}")
-                self.v_end.set(f"{first['end']:.2f}")
+                self.v_start.set(format_timecode(first["start"]))
+                self.v_end.set(format_timecode(first["end"]))
                 if stale:
                     self._set_status(
                         f"{t('cues_batch_done', n=len(resolved))} "
@@ -960,8 +995,8 @@ class CueEditorTab:
             )
             self._autosave()
             first = proposals[0]
-            self.v_start.set(f"{first['start']:.2f}")
-            self.v_end.set(f"{first['end']:.2f}")
+            self.v_start.set(format_timecode(first["start"]))
+            self.v_end.set(format_timecode(first["end"]))
             if len(proposals) > 1:
                 self._set_status(t("cues_batch_done", n=len(proposals)), "green")
             else:
