@@ -866,7 +866,7 @@ def render_karaoke_ass(
         anchor_x, anchor_y = _anchor_position(style, play_res_x, play_res_y)
         verse_width = max(1, play_res_x - style.margin_l - style.margin_r)
         invisible = "{\\alpha&HFF&\\fscx100\\fscy100}."
-        lead_s = _SCROLL_ENTRY_LEAD_MS / 1000.0
+        lead_s = max(0, int(style.entry_lead_ms)) / 1000.0
         pause_gap = max(0.5, float(style.scroll_pause_seconds))
         active_size = int(style.active_font_size or style.font_size)
         base_size = int(style.font_size)
@@ -880,12 +880,15 @@ def render_karaoke_ass(
                 # cue start instead of adding another entry lead.
                 event_starts.append(max(0.0, cue.start))
                 continue
-            lead = lead_s
+            previous_end = cues[index - 1].end
+            # Nunca comecar antes do fim da pagina anterior: antecipar demais
+            # cortava o \move do scroll no meio e dava a impressao de pulo.
+            floor = previous_end + 0.01
             lead = min(
-                lead,
-                max(0.0, cue.start - cues[index - 1].end - 0.01),
+                max(0.0, lead_s),
+                max(0.0, cue.start - previous_end - 0.01),
             )
-            event_starts.append(max(0.0, cue.start - lead))
+            event_starts.append(max(floor, cue.start - lead))
         for index, cue in enumerate(cues):
             move_ms = max(
                 200,
@@ -1012,14 +1015,21 @@ def render_karaoke_ass(
 
             end_seconds = cue.end + 1.0
             fade_ms = 0
+            next_continuous = False
             if index + 1 < len(cues):
                 following = cues[index + 1]
                 next_event_start = event_starts[index + 1]
                 gap = following.start - cue.end
-                if gap <= pause_gap:
-                    # The next block starts at the same instant and shares the
-                    # same lines, so the hand-off is invisible.
-                    end_seconds = max(cue.start + 0.05, next_event_start)
+                next_continuous = gap <= pause_gap
+                if next_continuous:
+                    # End only after this block's \move finished and just before
+                    # the next block appears; never truncate the animation.
+                    # No +0.05 buffer here: it made the two pages overlap and
+                    # libass reflowed them, which looked like a jump.
+                    end_seconds = max(
+                        cue.end + 0.001,
+                        next_event_start - 0.005,
+                    )
                 else:
                     # Long pause: keep the line fully visible for one second
                     # after the last word, then fade it out.
@@ -1028,7 +1038,9 @@ def render_karaoke_ass(
             else:
                 fade_ms = min(style.transition_ms, 400)
                 end_seconds = cue.end + 1.0 + fade_ms / 1000.0
-            if continuous:
+            # A primeira pagina tambem precisa terminar meio passo acima para
+            # casar com a posicao inicial do segundo bloco (sem salto).
+            if continuous or (index == 0 and next_continuous):
                 start_y = int(round(anchor_y + line_step / 2))
                 end_y = int(round(anchor_y - line_step / 2))
             else:
