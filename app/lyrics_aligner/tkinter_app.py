@@ -37,6 +37,7 @@ from . import settings as settings_module
 from .i18n import available_languages, language_label, mark, t
 from .platform_paths import application_data_root
 from .project_context import ProjectContext
+from .tk_scroll import ScrollableFrame
 from .ui_scale import UiScale
 
 APP_VERSION = "1.3.0"
@@ -106,6 +107,10 @@ class VilmTkApp:
         self.pipeline_tools = None
         self._production_events_bound = False
         self._audio_events_bound = False
+        # Hosts rolaveis: Producao e vertical; Legendas ganha a barra
+        # horizontal porque a barra de botoes pode ultrapassar a janela.
+        self._cue_scroll = None
+        self._production_scroll = None
 
         # Fila de eventos e registradores da fachada.
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -453,11 +458,21 @@ class VilmTkApp:
         from .tk_assistant_tab import AssistantTab
 
         self.projects_tab = ProjectsTab(self, self.tab_projects)
-        self.cue_editor_tab = CueEditorTab(self.tab_cue_editor, self)
-        # Bloco G vive dentro de Legendas, sem midia/letra/align/burn/log/progresso.
-        self.pipeline_tools = PipelineTab(
-            self.tab_cue_editor, self, tools_only=True
+        # Legendas empilha CueEditorTab + Bloco G; sem rolagem os ultimos
+        # campos ficam abaixo da area visivel quando o log ocupa a base.  A
+        # barra de botoes do editor pode ficar mais larga que a janela: so
+        # este host usa rolagem horizontal.
+        self._cue_scroll = ScrollableFrame(
+            self.tab_cue_editor, horizontal=True
         )
+        self.cue_editor_scroll = self._cue_scroll
+        self.cue_editor_scroll.pack(fill=tk.BOTH, expand=True)
+        cue_host = self.cue_editor_scroll.inner
+        # Atalhos/DnD das duas abas continuam instalados neste inner; os
+        # widgets seguem descendentes e o canvas nao entra na cadeia de foco.
+        self.cue_editor_tab = CueEditorTab(cue_host, self)
+        # Bloco G vive dentro de Legendas, sem midia/letra/align/burn/log/progresso.
+        self.pipeline_tools = PipelineTab(cue_host, self, tools_only=True)
         self.settings_tab = SettingsTab(
             self.tab_settings, self, self.profiles_path, self.settings_path
         )
@@ -468,7 +483,15 @@ class VilmTkApp:
         if self.production_tab is None:
             from .tk_production_tab import ProductionTab
 
-            self.production_tab = ProductionTab(self, self.tab_production)
+            # A aba Producao tambem empilha mais conteudo que a altura
+            # disponivel: o host rola sem recriar a aba ao trocar de aba.
+            # Producao permanece somente vertical (sem barra horizontal).
+            self._production_scroll = ScrollableFrame(self.tab_production)
+            self.production_scroll = self._production_scroll
+            self.production_scroll.pack(fill=tk.BOTH, expand=True)
+            self.production_tab = ProductionTab(
+                self, self.production_scroll.inner
+            )
             self._bind_production_events()
         return self.production_tab
 
@@ -846,6 +869,18 @@ class VilmTkApp:
             style.configure("TLabelframe.Label", background=bg, foreground=accent)
         except Exception:
             pass
+        # O canvas nasce com o fundo do TFrame, mas trocar o tema (claro/escuro
+        # em Configuracoes avancadas) reconfigura o estilo depois da criacao.
+        for host in (
+            getattr(self, "_cue_scroll", None),
+            getattr(self, "_production_scroll", None),
+        ):
+            apply_theme = getattr(host, "apply_theme", None)
+            if callable(apply_theme):
+                try:
+                    apply_theme()
+                except Exception:
+                    pass
 
     def _on_close(self) -> None:
         try:

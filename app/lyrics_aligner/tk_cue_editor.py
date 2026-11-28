@@ -10,6 +10,7 @@ import os
 import queue
 import threading
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, ttk
 from weakref import WeakSet
 
@@ -73,10 +74,14 @@ class CueEditorTab:
         self._play_gen = 0
         self._realign_gen = 0
         self._play_thread: threading.Thread | None = None
+        # Single-flight do realinhamento: a thread viva bloqueia um segundo
+        # worker (Demucs/Whisper nao oferecem cancelamento, ver _realign_selected).
+        self._realign_thread: threading.Thread | None = None
         # Cross-thread hand-off.  Workers only ever put on these queues; every
         # widget/undo/autosave mutation is performed on the GUI thread by the
-        # single pump installed below.
-        self._status_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        # single pump installed below.  Status entries carry optional play and
+        # realign generations so a superseded worker cannot post stale text.
+        self._status_queue: queue.Queue[tuple[str, str, int | None, int | None]] = queue.Queue()
         self._proposal_queue: queue.Queue[tuple[int, list[dict]]] = queue.Queue()
         self._play_queue: queue.Queue[tuple[int, bytes, float, int]] = queue.Queue()
         self._workers = 0
@@ -263,9 +268,40 @@ class CueEditorTab:
         """GUI-thread status write.  Called only from main-thread callbacks."""
         self.status.config(text=text, foreground=color)
 
-    def _queue_status(self, text: str, color: str = "blue") -> None:
-        """Worker-thread safe status hand-off (never touches Tcl directly)."""
-        self._status_queue.put((text, color))
+    def _queue_status(
+        self,
+        text: str,
+        color: str = "blue",
+        *,
+        play_gen: int | None = None,
+        realign_gen: int | None = None,
+    ) -> None:
+        """Worker-thread safe status hand-off (never touches Tcl directly).
+
+        ``play_gen``/``realign_gen`` bind the message to a worker generation.
+        The pump drops it when that generation was superseded (Stop/new Play or
+        a newer realign), so an old worker cannot overwrite fresh status text.
+        """
+        self._status_queue.put((text, color, play_gen, realign_gen))
+
+    def _apply_status(
+        self,
+        text: str,
+        color: str = "blue",
+        play_gen: int | None = None,
+        realign_gen: int | None = None,
+    ) -> None:
+        """Apply a queued status on the GUI thread, re-checking generations.
+
+        The check happens here too (not only when draining the queue) because
+        ``parent.after(0, ...)`` callbacks may already be pending when Stop or
+        a new Play bumps the generation.
+        """
+        if play_gen is not None and play_gen != self._play_gen:
+            return
+        if realign_gen is not None and realign_gen != self._realign_gen:
+            return
+        self._set_status(text, color)
 
     def _worker_begin(self) -> None:
         """Called on the GUI thread just before a worker thread is started."""
@@ -295,11 +331,20 @@ class CueEditorTab:
         try:
             while True:
                 try:
-                    text, color = self._status_queue.get_nowait()
+                    entry = self._status_queue.get_nowait()
                 except queue.Empty:
                     break
+                text, color = entry[0], entry[1]
+                play_gen = entry[2] if len(entry) > 2 else None
+                realign_gen = entry[3] if len(entry) > 3 else None
+                if play_gen is not None and play_gen != self._play_gen:
+                    continue
+                if realign_gen is not None and realign_gen != self._realign_gen:
+                    continue
                 self.parent.after(
-                    0, lambda tx=text, co=color: self.status.config(text=tx, foreground=co)
+                    0,
+                    lambda tx=text, co=color, pg=play_gen, rg=realign_gen:
+                    self._apply_status(tx, co, pg, rg),
                 )
             while True:
                 try:
@@ -311,11 +356,14 @@ class CueEditorTab:
                 )
             while True:
                 try:
-                    gen, wav, duration, count = self._play_queue.get_nowait()
+                    item = self._play_queue.get_nowait()
                 except queue.Empty:
                     break
+                gen, wav, duration, count = item[:4]
+                media_name = item[4] if len(item) > 4 else ""
                 self.parent.after(
-                    0, lambda g=gen, w=wav, d=duration, n=count: self._start_playback(g, w, d, n)
+                    0, lambda g=gen, w=wav, d=duration, n=count, m=media_name:
+                    self._start_playback(g, w, d, n, m)
                 )
             # A single chain lives for the whole instance: never replace the
             # queues and never start a second pump while this one is alive.
@@ -339,6 +387,50 @@ class CueEditorTab:
             if 0 <= idx < len(self.cues) and idx not in indices:
                 indices.append(idx)
         return sorted(indices)
+
+    def _select_existing(self, indices: list[int], fallback: int | None = None) -> None:
+        """Seleciona os cues afetados que ainda existem (ou o mais proximo).
+
+        ``_refresh`` recria todas as linhas e limpa a selecao; chamar este
+        helper depois dele preserva o contexto visual.  Indices fora da faixa
+        viram o cue valido mais proximo (fim da lista).
+        """
+        if not self.cues:
+            return
+        existing: list[str] = []
+        for idx in indices:
+            if not 0 <= idx < len(self.cues):
+                continue
+            iid = str(idx + 1)
+            try:
+                if self.tree.exists(iid):
+                    existing.append(iid)
+            except Exception:
+                continue
+        if not existing:
+            target = fallback if fallback is not None else 0
+            target = min(max(int(target), 0), len(self.cues) - 1)
+            iid = str(target + 1)
+            try:
+                if self.tree.exists(iid):
+                    existing = [iid]
+            except Exception:
+                existing = []
+        if not existing:
+            return
+        try:
+            self.tree.selection_set(existing)
+            # ttk.Treeview exposes ``focus(item)``; some Tk builds also expose
+            # ``activate(item)``.  Prefer the latter when present and fall back
+            # to ``focus`` so both keep the active row visible/selected.
+            activate = getattr(self.tree, "activate", None)
+            if callable(activate):
+                activate(existing[0])
+            else:
+                self.tree.focus(existing[0])
+            self.tree.see(existing[0])
+        except Exception:
+            pass
 
     # ---- data ----
     def set_cues(self, cues: list[Cue]) -> None:
@@ -540,14 +632,96 @@ class CueEditorTab:
         else:
             self._set_status(t("timeline_ok"), "green")
 
+    # ---- audio compartilhado (aba Producao) ----------------------------
+    @staticmethod
+    def _existing_file(value) -> Path | None:
+        """Normaliza um caminho opcional; devolve so quando for arquivo."""
+        if not value:
+            return None
+        try:
+            path = Path(value)
+            return path if path.is_file() else None
+        except (TypeError, ValueError, OSError):
+            return None
+
+    def _production_tab(self):
+        """Aba Producao pela fachada, criando-a apenas quando necessario."""
+        app = self.app
+        ensure = getattr(app, "_ensure_production", None)
+        production = None
+        if callable(ensure):
+            try:
+                production = ensure()
+            except Exception:
+                production = None
+        if production is None:
+            production = getattr(app, "production_tab", None)
+        return production
+
+    def _shared_audio(self) -> Path | None:
+        """Midia unica do programa: Producao, depois Bloco G, depois fachada."""
+        production = self._production_tab()
+        current = getattr(production, "current_media", None)
+        if callable(current):
+            try:
+                path = self._existing_file(current())
+            except Exception:
+                path = None
+            if path is not None:
+                return path
+        tools = getattr(self.app, "pipeline_tools", None)
+        if tools is not None:
+            path = self._existing_file(getattr(tools, "cantado_path", None))
+            if path is not None:
+                return path
+        return self._existing_file(getattr(self.app, "media_path", None))
+
+    def _adopt_media(self, path: Path) -> None:
+        """Registra na Producao a midia escolhida pelo dialogo desta aba."""
+        production = self._production_tab()
+        adopt = getattr(production, "adopt_media", None)
+        if callable(adopt):
+            try:
+                adopt(path)
+            except Exception as exc:
+                self._log(f"Falha ao adotar midia na Producao: {exc}")
+
+    def _audio_for_action(self) -> Path | None:
+        """Reutiliza a midia compartilhada; sem ela, pergunta uma unica vez."""
+        audio = self._shared_audio()
+        if audio is not None:
+            return audio
+        selected = filedialog.askopenfilename(title=t("select_audio_video"))
+        if not selected:
+            return None
+        path = Path(selected)
+        self._adopt_media(path)
+        return path
+
     def _realign_selected(self) -> None:
         indices = self._selected_indices()
         if not indices:
             self._set_status(t("select_cue"), "red")
             return
-        audio = filedialog.askopenfilename(title=t("select_audio_video"))
-        if not audio:
+        # Single-flight: Demucs/Whisper nao expoem API de cancelamento.  Com a
+        # thread anterior viva apenas avisamos; nao iniciamos outro worker nem
+        # tocamos na geracao atual (o resultado pendente continua valido).
+        current = getattr(self, "_realign_thread", None)
+        if current is not None and current.is_alive():
+            message = t("realign_running")
+            self._log(
+                "Re-derivação já em andamento; Demucs/Whisper não são canceláveis."
+            )
+            self._set_status(message, "blue")
             return
+        audio = self._audio_for_action()
+        if audio is None:
+            return
+        # Sem API de cancelamento em Demucs/StableWhisper: o status informa
+        # que o processamento iniciado nao pode ser interrompido.
+        label = f"{t('realign_running')} — {audio.name}"
+        self._log(label)
+        self._set_status(label, "blue")
         snapshot = [
             (idx, self.cues[idx].start, self.cues[idx].end, self.cues[idx].text)
             for idx in indices
@@ -559,32 +733,81 @@ class CueEditorTab:
         def worker() -> None:
             proposals: list[dict] = []
             try:
-                from .segment_realign import realign_segment
+                try:
+                    from .segment_realign import realign_segment
 
-                for idx, start, end, text in snapshot:
-                    proposal = realign_segment(audio, start, end, text)
-                    if proposal is None:
-                        continue
-                    proposals.append({
-                        "idx": idx,
-                        "start": float(proposal["start"]),
-                        "end": float(proposal["end"]),
-                        "text": text,
-                    })
-            except Exception as exc:
-                self._queue_status(t("error_msg", exc=exc), "red")
-                proposals = []
-            try:
+                    for idx, start, end, text in snapshot:
+                        proposal = realign_segment(str(audio), start, end, text)
+                        if proposal is None:
+                            continue
+                        proposals.append({
+                            "idx": idx,
+                            "start": float(proposal["start"]),
+                            "end": float(proposal["end"]),
+                            "text": text,
+                            # Identidade capturada antes do worker: a
+                            # confirmacao so aplica no cue que ainda for este.
+                            "orig_start": float(start),
+                            "orig_end": float(end),
+                            "orig_text": text,
+                        })
+                except Exception as exc:
+                    # Erro de uma geracao antiga nunca substitui o status da
+                    # acao nova; o filtro e reaplicado no pump/_apply_status.
+                    if gen == self._realign_gen:
+                        self._queue_status(
+                            t("error_msg", exc=exc), "red", realign_gen=gen
+                        )
+                    # A2: nao enfileirar realign_none depois do erro real.
+                    return
                 if gen != self._realign_gen:
                     return
                 if proposals:
                     self._proposal_queue.put((gen, proposals))
                 else:
-                    self._queue_status(t("realign_none"), "red")
+                    self._queue_status(
+                        t("realign_none"), "red", realign_gen=gen
+                    )
             finally:
                 self._worker_end()
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._realign_thread = threading.Thread(target=worker, daemon=True)
+        self._realign_thread.start()
+
+    @staticmethod
+    def _cue_matches_snapshot(cue: Cue, start, end, text) -> bool:
+        """True when ``cue`` still is the snapshot entry (1e-6 tolerance)."""
+        try:
+            return (
+                cue.text == text
+                and abs(float(cue.start) - float(start)) <= 1e-6
+                and abs(float(cue.end) - float(end)) <= 1e-6
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _locate_realign_cue(self, proposal: dict) -> int | None:
+        """Index of the snapshot cue in the current list, or ``None``.
+
+        The captured index is only trusted while its cue still has the same
+        start/end/text.  If the list was edited during the worker, search for
+        the same identity anywhere; when it is gone the proposal is stale.
+        """
+        try:
+            idx = int(proposal["idx"])
+            start = proposal["orig_start"]
+            end = proposal["orig_end"]
+            text = proposal["orig_text"]
+        except (KeyError, TypeError, ValueError):
+            return None
+        if 0 <= idx < len(self.cues) and self._cue_matches_snapshot(
+            self.cues[idx], start, end, text
+        ):
+            return idx
+        for pos, cue in enumerate(self.cues):
+            if self._cue_matches_snapshot(cue, start, end, text):
+                return pos
+        return None
 
     def _confirm_realign(self, gen: int, proposals: list[dict]) -> None:
         """GUI-thread confirmation and mutation of a realign proposal batch."""
@@ -599,6 +822,56 @@ class CueEditorTab:
             for p in proposals
         ]
         if messagebox.askyesno(t("realign_title"), "\n\n".join(lines)):
+            # Propostas do worker carregam a identidade capturada no snapshot.
+            # So aplicam se o cue ainda existir com o mesmo start/end/texto;
+            # caso contrario a proposta e ignorada (nunca cai em outro cue).
+            snapshot_based = all(
+                "orig_start" in p and "orig_end" in p and "orig_text" in p
+                for p in proposals
+            )
+            if snapshot_based:
+                resolved: list[tuple[int, dict]] = []
+                stale = 0
+                for p in proposals:
+                    target = self._locate_realign_cue(p)
+                    if target is None:
+                        stale += 1
+                        continue
+                    resolved.append((target, p))
+                if not resolved:
+                    self._set_status(t("realign_stale"), "red")
+                    return
+                self._push_undo()
+                applied: list[int] = []
+                for target, p in resolved:
+                    self.cues[target] = Cue(
+                        text=p["text"], start=p["start"], end=p["end"]
+                    )
+                    applied.append(target)
+                self._refresh()
+                # _refresh recria as linhas: reaplicar a selecao dos cues
+                # aplicados para nao perder o contexto (Play nao muda selecao).
+                self._select_existing(applied, fallback=applied[0])
+                self._autosave()
+                first = resolved[0][1]
+                self.v_start.set(f"{first['start']:.2f}")
+                self.v_end.set(f"{first['end']:.2f}")
+                if stale:
+                    self._set_status(
+                        f"{t('cues_batch_done', n=len(resolved))} "
+                        f"{t('realign_stale')}",
+                        "green",
+                    )
+                elif len(resolved) > 1:
+                    self._set_status(
+                        t("cues_batch_done", n=len(resolved)), "green"
+                    )
+                else:
+                    self._set_status(t("realign_applied"), "green")
+                return
+
+            # Compatibilidade C1: chamadas diretas sem identidade de snapshot
+            # mantem a aplicacao por indice validado (nunca fora da lista).
             self._push_undo()
             for p in proposals:
                 idx = p["idx"]
@@ -607,6 +880,11 @@ class CueEditorTab:
                         text=p["text"], start=p["start"], end=p["end"]
                     )
             self._refresh()
+            # _refresh recria as linhas: reaplicar a selecao dos cues
+            # realinhados para nao perder o contexto (Play nao muda selecao).
+            self._select_existing(
+                [p["idx"] for p in proposals], fallback=proposals[0]["idx"]
+            )
             self._autosave()
             first = proposals[0]
             self.v_start.set(f"{first['start']:.2f}")
@@ -647,9 +925,12 @@ class CueEditorTab:
         # Single-flight: purge the previous take before a new one starts.
         self._stop_cue(silent=True)
 
-        audio = filedialog.askopenfilename(title=t("select_audio_video"))
-        if not audio:
+        audio = self._audio_for_action()
+        if audio is None:
             return
+        label = f"{t('playing_cues_internal', n=len(indices))} — {audio.name}"
+        self._log(label)
+        self._set_status(label, "blue")
 
         spans = [(self.cues[i].start, self.cues[i].end) for i in indices]
         total = sum(max(0.0, end - start) + 0.6 for start, end in spans)
@@ -663,9 +944,15 @@ class CueEditorTab:
 
         def worker() -> None:
             try:
+                # Stop/new Play bumps _play_gen: an old extraction must not
+                # play audio or post status/errors over the new action.
+                if gen != self._play_gen:
+                    return
                 ffmpeg = self._find_ffmpeg()
                 if not ffmpeg:
-                    self._queue_status(t("ffmpeg_not_found"), "red")
+                    self._queue_status(
+                        t("ffmpeg_not_found"), "red", play_gen=gen
+                    )
                     return
 
                 frames: list[bytes] = []
@@ -673,9 +960,11 @@ class CueEditorTab:
                 sampwidth = 0
                 rate = 0
                 for start, end in spans:
+                    if gen != self._play_gen:
+                        return
                     cmd = [
                         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                        "-ss", f"{max(0.0, start - 0.3):.3f}", "-i", audio,
+                        "-ss", f"{max(0.0, start - 0.3):.3f}", "-i", str(audio),
                         "-t", f"{max(0.0, end - start) + 0.6:.3f}",
                         "-vn", "-ac", "2", "-ar", "44100", "-f", "wav", "pipe:1",
                     ]
@@ -684,22 +973,35 @@ class CueEditorTab:
                             cmd, check=False, capture_output=True, timeout=60
                         )
                     except subprocess.TimeoutExpired:
-                        self._queue_status(t("audio_extract_timeout"), "red")
+                        if gen == self._play_gen:
+                            self._queue_status(
+                                t("audio_extract_timeout"), "red", play_gen=gen
+                            )
+                        return
+                    if gen != self._play_gen:
                         return
                     data = getattr(result, "stdout", b"") or b""
                     if not data:
-                        self._queue_status(t("audio_extract_failed"), "red")
+                        self._queue_status(
+                            t("audio_extract_failed"), "red", play_gen=gen
+                        )
                         return
                     with wave.open(io.BytesIO(data), "rb") as wav:
                         ch, sw, fr = wav.getnchannels(), wav.getsampwidth(), wav.getframerate()
                         if channels == 0:
                             channels, sampwidth, rate = ch, sw, fr
                         elif (ch, sw, fr) != (channels, sampwidth, rate):
-                            self._queue_status(t("audio_extract_failed"), "red")
+                            self._queue_status(
+                                t("audio_extract_failed"), "red", play_gen=gen
+                            )
                             return
                         frames.append(wav.readframes(wav.getnframes()))
+                if gen != self._play_gen:
+                    return
                 if not frames:
-                    self._queue_status(t("audio_extract_failed"), "red")
+                    self._queue_status(
+                        t("audio_extract_failed"), "red", play_gen=gen
+                    )
                     return
 
                 buf = io.BytesIO()
@@ -713,9 +1015,14 @@ class CueEditorTab:
                 # A newer Play click supersedes this one: do not play stale audio.
                 if gen != self._play_gen:
                     return
-                self._play_queue.put((gen, wav_bytes, total, len(spans)))
+                self._play_queue.put(
+                    (gen, wav_bytes, total, len(spans), audio.name)
+                )
             except Exception as exc:
-                self._queue_status(t("config_error", exc=exc), "red")
+                if gen == self._play_gen:
+                    self._queue_status(
+                        t("config_error", exc=exc), "red", play_gen=gen
+                    )
             finally:
                 self._worker_end()
 
@@ -723,7 +1030,8 @@ class CueEditorTab:
         self._play_thread.start()
 
     def _start_playback(
-        self, gen: int, wav_bytes: bytes, duration: float, count: int
+        self, gen: int, wav_bytes: bytes, duration: float, count: int,
+        media_name: str = "",
     ) -> None:
         """GUI-thread playback start with a duration-based cleanup timer."""
         if gen != self._play_gen:
@@ -739,23 +1047,40 @@ class CueEditorTab:
             return
         winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
         self._playing_audio = wav_bytes
-        self._set_status(t("playing_cues_internal", n=count), "green")
+        message = t("playing_cues_internal", n=count)
+        if media_name:
+            message = f"{message} — {media_name}"
+        self._set_status(message, "green")
+        self._log(message)
         if self._clear_timer is not None:
             try:
                 self.parent.after_cancel(self._clear_timer)
             except Exception:
                 pass
         delay_ms = int((duration + 0.6) * 1000) + 500
-        self._clear_timer = self.parent.after(delay_ms, self._playback_finished)
+        # Bind the timer to this generation: a timer left over from a previous
+        # take must not clear/replace the status of the current playback.
+        self._clear_timer = self.parent.after(
+            delay_ms, lambda g=gen: self._playback_finished(g)
+        )
 
-    def _playback_finished(self) -> None:
+    def _playback_finished(self, gen: int | None = None) -> None:
         """Release the retained WAV bytes once playback should be over."""
+        if gen is not None and gen != self._play_gen:
+            return
         self._clear_timer = None
         self._playing_audio = b""
         self._set_status(t("stopped_cue"), "blue")
 
     def _stop_cue(self, *, silent: bool = False) -> None:
-        """Purge any in-memory playback and release the retained WAV bytes."""
+        """Purge any in-memory playback and release the retained WAV bytes.
+
+        Invalidate the extraction generation *before* purging: a worker still
+        running ffmpeg sees the stale generation and exits without touching
+        winsound or posting status.  ``_play_selected`` allocates the next
+        generation only after this stop.
+        """
+        self._play_gen += 1
         try:
             import winsound
         except ImportError:

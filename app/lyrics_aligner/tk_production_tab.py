@@ -37,6 +37,7 @@ from .media import waveform_peaks
 from .process_runner import JobCancelled, console_python, run_job
 from .project import update_project_meta
 from .services.align import generate_alignment
+from .tk_tooltip import add_tooltip
 
 APP_NAME = "Vilm Lyrics Aligner"
 VILM_APP_PATH = Path(__file__).resolve().parents[2] / "app"
@@ -112,6 +113,8 @@ class ProductionTab:
         # Estado do job principal: o modulo e o dono; a fachada so o expoe
         # por propriedades somente-leitura/escrita para compatibilidade.
         self.media_path: Path | None = None
+        # Playback opcional (2o audio): contexto de sessao, nunca gravado.
+        self.playback_path: Path | None = None
         self.duration = 0.0
         self.peaks: list[float] = []
         self.range_start = 0.0
@@ -244,6 +247,26 @@ class ProductionTab:
         self.media_name.pack(side=LEFT, fill=X, expand=True)
         self.browse_button = self._button(media_row, "browse", self._browse_media)
         self.browse_button.pack(side=RIGHT, padx=(8, 0))
+
+        playback_row = ttk.Frame(parent)
+        playback_row.pack(fill=X, pady=(6, 0))
+        self.playback_label = self._label(playback_row, "playback_label")
+        self.playback_label.pack(side=LEFT)
+        # Espelho em StringVar (padrao do Bloco G) alem do Label: ambos sao
+        # contexto de sessao e nunca vao para profiles/settings.
+        self.playback_var = StringVar(value=t("no_media"))
+        mark(self.playback_var, "no_media", kind="variable")
+        self.playback_name = ttk.Label(playback_row, text=t("no_media"),
+                                       relief="sunken", padding=6)
+        mark(self.playback_name, "no_media")
+        self.playback_name.pack(side=LEFT, fill=X, expand=True, padx=(6, 0))
+        self.clear_playback_button = self._button(
+            playback_row, "clear_button", self._clear_playback)
+        self.clear_playback_button.pack(side=RIGHT, padx=(8, 0))
+        self.select_playback_button = self._button(
+            playback_row, "select_button", self._select_playback)
+        self.select_playback_button.pack(side=RIGHT)
+        add_tooltip(self.select_playback_button, t("tip_select_playback"))
 
         self.range_label = self._label(parent, "range", style="Section.TLabel")
         self.range_label.pack(anchor="w", pady=(14, 0))
@@ -426,10 +449,12 @@ class ProductionTab:
         self.profile_info.configure(text=description)
         if self.media_path is None:
             self.media_name.configure(text=t("no_media"))
+        self._refresh_playback_name()
         current_mode = self.mode_box.current()
         self.mode_box.configure(values=[t("auto"), t("manual")])
         self.mode_box.current(max(0, current_mode))
-        audio_worker = self.app.audio_worker
+        # A aba Audio pode nao existir (lazy): getattr evita AttributeError.
+        audio_worker = getattr(self.app, "audio_worker", None)
         audio_busy = audio_worker is not None and audio_worker.is_alive()
         if not self.production_busy() and not audio_busy:
             self.status.configure(text=t("ready"))
@@ -614,14 +639,17 @@ class ProductionTab:
         return "".join(ch for ch in name if ch not in invalid).strip() or folder.name
 
     def _write_history(self, folder: Path, outputs: list[str],
-                       warnings: list[str]) -> None:
+                       warnings: list[str], profile: str | None = None) -> None:
         path = folder / "history.csv"
         is_new = not path.exists()
+        # No lote, ``profile`` vem do snapshot capturado na GUI; o default
+        # preserva o comportamento das chamadas fora do lote.
+        profile = self.active_profile if profile is None else profile
         try:
             with path.open("a", encoding="utf-8-sig", newline="") as handle:
                 handle.write(
                     ("" if is_new else "\n")
-                    + f"{datetime.now():%Y-%m-%d %H:%M:%S};{self.active_profile};"
+                    + f"{datetime.now():%Y-%m-%d %H:%M:%S};{profile};"
                     + ";".join(Path(o).name for o in outputs)
                     + ";" + " | ".join(warnings)[:300]
                 )
@@ -629,7 +657,8 @@ class ProductionTab:
             pass
 
     def _record_history(self, folders, outputs: list[str],
-                        warnings: list[str]) -> None:
+                        warnings: list[str],
+                        profile: str | None = None) -> None:
         """Grava history.csv uma vez por pasta, sem duplicar a mesma linha."""
         seen: set[str] = set()
         for folder in folders:
@@ -643,7 +672,7 @@ class ProductionTab:
             if key in seen:
                 continue
             seen.add(key)
-            self._write_history(folder, outputs, warnings)
+            self._write_history(folder, outputs, warnings, profile=profile)
 
     def _update_project_outputs(self, project_dir: str | Path | None,
                                 outputs: dict[str, str] | None = None,
@@ -695,6 +724,7 @@ class ProductionTab:
             "name_template": self.name_var.get(),
             "profile": self.active_profile,
             "scene": self.app.scene_snapshot(),
+            "playback": self.playback_path,
         }
         self.cancel_event.clear()
         self.cancel_button.pack(side=RIGHT)
@@ -711,108 +741,229 @@ class ProductionTab:
         logo_value = snapshot["logo"].strip()
         transition = snapshot["transition"]
         name_template = snapshot["name_template"]
+        playback_value = snapshot.get("playback")
+        selected_playback: Path | None = None
+        if playback_value:
+            try:
+                candidate = Path(snapshot["playback"])
+            except (TypeError, ValueError):
+                candidate = None
+            if candidate is not None and candidate.is_file():
+                selected_playback = candidate
         has_scene = bool(snapshot["scene"]["layers"]) \
             if "layers" in snapshot["scene"] else False
         cancelled = False
-        for item in items:
-            if self.cancel_event.is_set():
-                cancelled = True
-                break
-            media = Path(item)
-            folder = media.parent
-            lyrics = folder / "letra.txt"
-            if not lyrics.is_file():
-                self.app.emit("batch_status", t("batch_no_lyrics", folder=folder.name))
-                continue
-            images = [p for p in folder.iterdir()
-                      if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}]
-            title = next((p for p in images if "FUNDO" not in p.name.upper()), None)
-            bg = Path(bg_value) if bg_value else next(
-                (p for p in images if "FUNDO" in p.name.upper()), None)
-            playback = next((p for p in folder.iterdir()
-                             if p.is_file() and "PLAYBACK" in p.name.upper()), None)
-            logo = Path(logo_value) if logo_value else None
-            saida = folder / "saida"
-            saida.mkdir(parents=True, exist_ok=True)
-            output = saida / (
-                self._scene_name_for(folder, len(items), template=name_template) + ".mp4"
-            )
-            self.app.emit("batch_status", t("batch_processing", folder=folder.name))
-            work = folder / "trabalho" / "cli"
-            cmd = [str(console_python(sys.executable)), "-m", "lyrics_aligner",
-                   "make", str(media), str(lyrics), "-o", str(output),
-                   "--profile", snapshot["profile"], "--work", str(work)]
-            if title:
-                cmd += ["--title-image", str(title)]
-            if bg and bg.is_file():
-                cmd += ["--background", str(bg)]
-            if logo and logo.is_file():
-                cmd += ["--logo", str(logo)]
-            if playback:
-                cmd += ["--playback", str(playback)]
-            if transition:
-                cmd += ["--transition", transition, "--transition-duration", "0.4"]
-            if has_scene:
-                from .scene import save_scene
-                scene_file = work / "scene.json"
-                save_scene(scene_file, snapshot["scene"])
-                cmd += ["--scene", str(scene_file)]
-            try:
-                result = run_job(cmd, env=env,
-                                 cancel_requested=self.cancel_event.is_set)
+        try:
+            for item in items:
                 if self.cancel_event.is_set():
                     cancelled = True
                     break
-                if result.returncode != 0:
+                media = Path(item)
+                folder = media.parent
+                try:
+                    # Todo acesso a pasta do item (iterdir, imagens,
+                    # mkdir, calculo do output) vive neste try: se a pasta
+                    # desaparecer no meio do lote, o item falha com status e o
+                    # laco continua; o finally externo sempre emite batch_done.
+                    lyrics = folder / "letra.txt"
+                    if not lyrics.is_file():
+                        self.app.emit(
+                            "batch_status",
+                            t("batch_no_lyrics", folder=folder.name),
+                        )
+                        continue
+                    entries = list(folder.iterdir())
+                    images = [
+                        p for p in entries
+                        if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+                    ]
+                    title = next(
+                        (p for p in images if "FUNDO" not in p.name.upper()), None
+                    )
+                    bg = Path(bg_value) if bg_value else next(
+                        (p for p in images if "FUNDO" in p.name.upper()), None
+                    )
+                    # Revalida o playback escolhido por item: o arquivo pode
+                    # ter sido removido depois do snapshot.  Nesse caso cai
+                    # para a deteccao automatica PLAYBACK da pasta.
+                    playback = selected_playback
+                    if playback is not None and not playback.is_file():
+                        selected_playback = None
+                        playback = None
+                    if playback is None:
+                        playback = next(
+                            (p for p in entries
+                             if p.is_file() and "PLAYBACK" in p.name.upper()),
+                            None,
+                        )
+                    playback_duplicate = False
+                    if playback is not None:
+                        try:
+                            playback_duplicate = playback.resolve() == media.resolve()
+                        except OSError:
+                            playback_duplicate = False
+                    if playback_duplicate:
+                        playback = None
+                    logo = Path(logo_value) if logo_value else None
+                    saida = folder / "saida"
+                    saida.mkdir(parents=True, exist_ok=True)
+                    output = saida / (
+                        self._scene_name_for(
+                            folder, len(items), template=name_template
+                        ) + ".mp4"
+                    )
+                    self.app.emit(
+                        "batch_status", t("batch_processing", folder=folder.name)
+                    )
+                    if playback_duplicate:
+                        # Playback == midia geraria video duplicado: descartado.
+                        self.app.emit(
+                            "batch_status",
+                            f"{folder.name}: {t('playback_ignored_same')}",
+                        )
+                    work = folder / "trabalho" / "cli"
+                    cmd = [
+                        str(console_python(sys.executable)), "-m", "lyrics_aligner",
+                        "make", str(media), str(lyrics), "-o", str(output),
+                        "--profile", snapshot["profile"], "--work", str(work),
+                    ]
+                    if title:
+                        cmd += ["--title-image", str(title)]
+                    if bg and bg.is_file():
+                        cmd += ["--background", str(bg)]
+                    if logo and logo.is_file():
+                        cmd += ["--logo", str(logo)]
+                    if playback:
+                        cmd += ["--playback", str(playback)]
+                    if transition:
+                        cmd += ["--transition", transition,
+                                "--transition-duration", "0.4"]
+                    if has_scene:
+                        from .scene import save_scene
+                        scene_file = work / "scene.json"
+                        save_scene(scene_file, snapshot["scene"])
+                        cmd += ["--scene", str(scene_file)]
+                    result = run_job(
+                        cmd, env=env,
+                        cancel_requested=self.cancel_event.is_set,
+                    )
+                    if self.cancel_event.is_set():
+                        cancelled = True
+                        break
+                    if result.returncode != 0:
+                        self.app.emit(
+                            "batch_status",
+                            t("batch_failed", folder=folder.name,
+                              detail=(result.output or "")[-300:]),
+                        )
+                        continue
+                    self.app.emit(
+                        "batch_status", t("batch_ok", folder=folder.name)
+                    )
+                    report_path = work / "qc.json"
+                    report = json.loads(report_path.read_text(encoding="utf-8")) \
+                        if report_path.is_file() else {}
+                    warnings = list(report["warnings"]) \
+                        if "warnings" in report else []
+                    for warning in warnings:
+                        self.app.emit("qc", f"{folder.name}: {warning}")
+                    outputs = report["outputs"] \
+                        if "outputs" in report else [str(output)]
+                    project_root = self.app.project_root_for(media)
+                    self._record_history(
+                        [folder, saida, project_root], outputs, warnings,
+                        profile=snapshot["profile"],
+                    )
+                    self._update_project_outputs(
+                        project_root,
+                        outputs={
+                            "desktop_batch_video": Path(output).name,
+                            "desktop_batch_qc": "qc.json",
+                        },
+                        desktop_batch={
+                            "profile": snapshot["profile"],
+                            "folder": folder.name,
+                            "video": Path(output).name,
+                            "qc": "qc.json",
+                            "warnings": warnings,
+                            "updated_at": datetime.now().isoformat(
+                                timespec="seconds"
+                            ),
+                        },
+                    )
+                except JobCancelled:
                     self.app.emit(
                         "batch_status",
-                        t("batch_failed", folder=folder.name,
-                          detail=(result.output or "")[-300:]))
-                    continue
-                self.app.emit("batch_status", t("batch_ok", folder=folder.name))
-                report_path = work / "qc.json"
-                report = json.loads(report_path.read_text(encoding="utf-8")) \
-                    if report_path.is_file() else {}
-                warnings = list(report["warnings"]) if "warnings" in report else []
-                for warning in warnings:
-                    self.app.emit("qc", f"{folder.name}: {warning}")
-                outputs = report["outputs"] if "outputs" in report else [str(output)]
-                project_root = self.app.project_root_for(media)
-                self._record_history([folder, saida, project_root], outputs, warnings)
-                self._update_project_outputs(
-                    project_root,
-                    outputs={
-                        "desktop_batch_video": Path(output).name,
-                        "desktop_batch_qc": "qc.json",
-                    },
-                    desktop_batch={
-                        "profile": snapshot["profile"],
-                        "folder": folder.name,
-                        "video": Path(output).name,
-                        "qc": "qc.json",
-                        "warnings": warnings,
-                        "updated_at": datetime.now().isoformat(timespec="seconds"),
-                    },
-                )
-            except JobCancelled:
-                self.app.emit("batch_status", t("batch_cancelled", folder=folder.name))
-                cancelled = True
-                break
-            except Exception as exc:
-                self.app.emit(
-                    "batch_status",
-                    t("batch_failed", folder=folder.name, detail=exc))
-        self.app.emit("batch_done", "cancelado" if cancelled else None)
+                        t("batch_cancelled", folder=folder.name),
+                    )
+                    cancelled = True
+                    break
+                except Exception as exc:
+                    self.app.emit(
+                        "batch_status",
+                        t("batch_failed", folder=folder.name, detail=exc),
+                    )
+        finally:
+            # Sempre fecha o lote na GUI, inclusive quando um item falha ou a
+            # pasta some: nenhuma excecao mata a thread em silencio.
+            self.app.emit("batch_done", "cancelado" if cancelled else None)
 
     # ---- midia, faixa e letra -------------------------------------------
+    def current_media(self) -> Path | None:
+        """Midia compartilhada, somente quando aponta para arquivo existente."""
+        if self.media_path is None:
+            return None
+        try:
+            path = Path(self.media_path)
+            return path if path.is_file() else None
+        except (TypeError, ValueError, OSError):
+            return None
+
+    def adopt_media(self, path) -> None:
+        """Adota uma midia escolhida por outra aba (unico ponto: _load_media)."""
+        self._load_media(Path(path))
+
+    def set_playback(self, path) -> None:
+        """Define o playback opcional; contexto de sessao, sem gravar disco."""
+        self.playback_path = Path(path) if path else None
+        self._refresh_playback_name()
+
+    def _refresh_playback_name(self) -> None:
+        name = self.playback_path.name if self.playback_path is not None \
+            else t("no_media")
+        try:
+            self.playback_var.set(name)
+        except Exception:
+            pass
+        try:
+            self.playback_name.configure(text=name)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _media_filetypes() -> list[tuple[str, str]]:
+        """Tipos de midia compartilhados por browse e playback (mesma lista)."""
+        return [
+            (t("audio_media_label"),
+             "*.mp4 *.mov *.mkv *.avi *.m4a *.aac *.mp3 *.wav *.flac *.ogg *.opus *.webm"),
+            (t("all_files_filetype"), "*.*"),
+        ]
+
+    def _select_playback(self) -> None:
+        selected = filedialog.askopenfilename(
+            title=t("select_playback_title"),
+            filetypes=self._media_filetypes(),
+        )
+        if selected:
+            self.set_playback(Path(selected))
+
+    def _clear_playback(self) -> None:
+        self.set_playback(None)
+
     def _browse_media(self) -> None:
         selected = filedialog.askopenfilename(
             title=t("browse"),
-            filetypes=[
-                (t("audio_media_label"),
-                 "*.mp4 *.mov *.mkv *.avi *.m4a *.aac *.mp3 *.wav *.flac *.ogg *.opus *.webm"),
-                (t("all_files_filetype"), "*.*"),
-            ],
+            filetypes=self._media_filetypes(),
         )
         if selected:
             self._load_media(Path(selected))
