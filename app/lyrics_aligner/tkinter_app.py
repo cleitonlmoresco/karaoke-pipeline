@@ -1006,6 +1006,17 @@ class VilmTkApp:
                     cue_state = {"srt": str(srt), "selected": []}
             if isinstance(cue_state, dict) and cue_state.get("srt"):
                 cue.restore_state(cue_state)
+        # Ao abrir/trocar de projeto, monta a Producao para preencher midia,
+        # playback, fundo e letra a partir da pasta canonica.
+        if (
+            load_defaults
+            and self.production_tab is None
+            and (Path(info.path) / "projeto.json").is_file()
+        ):
+            try:
+                self._ensure_production()
+            except Exception:
+                pass
         production_state = state.get("production")
         if isinstance(production_state, dict) and any(
             production_state.get(key)
@@ -1016,6 +1027,13 @@ class VilmTkApp:
             self.production_tab.restore_state(production_state)
         elif self.production_tab is not None:
             self.production_tab.restore_state({})
+        # Completa o que estiver vazio com os arquivos canonicos da pasta do
+        # projeto (midia CANTADO, playback, FUNDO, letra.txt).
+        if self.production_tab is not None:
+            try:
+                self.production_tab.load_project_defaults(info.path)
+            except Exception:
+                pass
 
     def _restore_workspace(self) -> None:
         """Retoma projeto, aba e estado das abas salvos na ultima sessao."""

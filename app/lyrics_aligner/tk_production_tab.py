@@ -35,7 +35,7 @@ from . import profiles_api
 from .i18n import mark, on_language_changed, t
 from .media import waveform_peaks
 from .process_runner import JobCancelled, console_python, run_job
-from .project import update_project_meta
+from .project import read_project_meta, update_project_meta
 from .services.align import generate_alignment
 from .tk_tooltip import add_tooltip
 
@@ -1060,6 +1060,93 @@ class ProductionTab:
             }
         except (TypeError, ValueError):
             self._restore_range_pending = None
+
+    @staticmethod
+    def _meta_media_name(value) -> str | None:
+        if isinstance(value, dict):
+            for key in ("cantado", "media", "video", "audio"):
+                name = value.get(key)
+                if name:
+                    return str(name)
+            return None
+        return str(value) if value else None
+
+    def load_project_defaults(self, project_dir) -> None:
+        """Preenche a Produção com o que ja existe na pasta do projeto.
+
+        So completa campos vazios: um estado salvo no workspace continua
+        tendo prioridade sobre as convencoes da pasta.
+        """
+        root = Path(project_dir)
+        meta_path = root / "projeto.json"
+        try:
+            meta = read_project_meta(meta_path) if meta_path.is_file() else {}
+        except (OSError, ValueError):
+            meta = {}
+
+        def resolve(name, patterns):
+            candidates = []
+            if name:
+                candidates.append(root / Path(str(name)).name)
+            for pattern in patterns:
+                candidates.extend(sorted(root.glob(pattern)))
+            for candidate in candidates:
+                if candidate.is_file():
+                    return candidate
+            return None
+
+        if self.media_path is None:
+            media = resolve(
+                self._meta_media_name(meta.get("media")),
+                ("*CANTADO*", "*cantado*"),
+            )
+            if media is None:
+                for ext in (".mp4", ".mpeg", ".mpg", ".mkv", ".avi", ".wav", ".mp3"):
+                    matches = sorted(root.glob(f"*{ext}"))
+                    if matches:
+                        media = matches[0]
+                        break
+            if media is not None:
+                self._load_media(media)
+
+        if self.playback_path is None:
+            playback = resolve(
+                self._meta_media_name(meta.get("playback")),
+                ("*PLAYBACK*", "*playback*"),
+            )
+            if playback is not None and playback.resolve() != (
+                self.media_path.resolve() if self.media_path else None
+            ):
+                self.set_playback(playback)
+
+        if not self.bg_var.get().strip():
+            bg = resolve(
+                str(meta.get("background") or "") or None,
+                ("FUNDO*", "*fundo*"),
+            )
+            if bg is not None:
+                self.bg_var.set(str(bg))
+
+        existing_lyrics = ""
+        try:
+            existing_lyrics = self.lyrics.get("1.0", "end-1c").strip()
+        except Exception:
+            pass
+        if not existing_lyrics:
+            lyrics_path = root / "letra.txt"
+            if not lyrics_path.is_file():
+                lyrics_path = resolve(
+                    str(meta.get("lyrics") or "") or None, ("letra.txt",)
+                )
+            if lyrics_path is not None and Path(lyrics_path).is_file():
+                try:
+                    text = Path(lyrics_path).read_text(encoding="utf-8-sig")
+                    self.lyrics.delete("1.0", END)
+                    self.lyrics.insert("1.0", text)
+                except OSError:
+                    pass
+        self._update_preview()
+        self._schedule_workspace_save()
 
     def _waveform_worker(self, path: Path) -> None:
         try:
