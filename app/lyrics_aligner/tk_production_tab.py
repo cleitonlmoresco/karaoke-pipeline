@@ -119,6 +119,8 @@ class ProductionTab:
         self.peaks: list[float] = []
         self.range_start = 0.0
         self.range_end = 0.0
+        # Faixa salva no workspace: aplicada quando o waveform terminar.
+        self._restore_range_pending: dict | None = None
         self.drag_start_x: float | None = None
         self.worker: threading.Thread | None = None
         self.cancel_event = threading.Event()
@@ -610,6 +612,7 @@ class ProductionTab:
             if item not in self.batch_list.get(0, END):
                 self.batch_list.insert(END, item)
         self._update_preview()
+        self._schedule_workspace_save()
 
     def _add_folder(self) -> None:
         folder = filedialog.askdirectory(title=t("select_hymns_folder"))
@@ -624,6 +627,7 @@ class ProductionTab:
                 if item not in self.batch_list.get(0, END):
                     self.batch_list.insert(END, item)
         self._update_preview()
+        self._schedule_workspace_save()
 
     def _scene_name_for(self, folder: Path, count: int,
                         template: str | None = None) -> str:
@@ -695,9 +699,11 @@ class ProductionTab:
     def _remove_batch(self) -> None:
         for index in reversed(self.batch_list.curselection()):
             self.batch_list.delete(index)
+        self._schedule_workspace_save()
 
     def _clear_batch(self) -> None:
         self.batch_list.delete(0, END)
+        self._schedule_workspace_save()
 
     def _append_qc(self, text: str) -> None:
         self.qc_text.configure(state="normal")
@@ -924,9 +930,10 @@ class ProductionTab:
         self._load_media(Path(path))
 
     def set_playback(self, path) -> None:
-        """Define o playback opcional; contexto de sessao, sem gravar disco."""
+        """Define o playback opcional; persistido apenas no workspace do app."""
         self.playback_path = Path(path) if path else None
         self._refresh_playback_name()
+        self._schedule_workspace_save()
 
     def _refresh_playback_name(self) -> None:
         name = self.playback_path.name if self.playback_path is not None \
@@ -975,7 +982,79 @@ class ProductionTab:
         self.set_status(t("loading"))
         self.peaks = []
         self._draw_waveform()
+        self._schedule_workspace_save()
         threading.Thread(target=self._waveform_worker, args=(path,), daemon=True).start()
+
+    def _schedule_workspace_save(self) -> None:
+        scheduler = getattr(self.app, "schedule_workspace_save", None)
+        if callable(scheduler):
+            try:
+                scheduler()
+            except Exception:
+                pass
+
+    def export_state(self) -> dict:
+        """Estado retomavel desta aba (somente caminhos/valores, nada de Tk)."""
+        return {
+            "media": str(self.media_path) if self.media_path else None,
+            "playback": str(self.playback_path) if self.playback_path else None,
+            "range_mode": self.range_mode.get(),
+            "range_start": float(self.range_start),
+            "range_end": float(self.range_end),
+            "batch": [str(item) for item in self.batch_list.get(0, END)],
+            "selected_batch": self.selected_batch_item(),
+            "bg": self.bg_var.get(),
+            "logo": self.logo_var.get(),
+            "transition": self.transition_var.get(),
+            "name_template": self.name_var.get(),
+        }
+
+    def restore_state(self, state: dict) -> None:
+        """Reaplica o estado salvo; ignora caminhos que nao existem mais."""
+        if not isinstance(state, dict):
+            return
+        self.bg_var.set(str(state.get("bg") or ""))
+        self.logo_var.set(str(state.get("logo") or ""))
+        self.transition_var.set(str(state.get("transition") or ""))
+        name_template = str(state.get("name_template") or "")
+        if name_template:
+            self.name_var.set(name_template)
+        media = state.get("media")
+        if media and Path(media).is_file():
+            self._load_media(Path(media))
+        else:
+            self.media_path = None
+            self.duration = 0.0
+            self.peaks = []
+            self.media_name.configure(text=t("no_media"))
+            self._draw_waveform()
+        playback = state.get("playback")
+        if playback and Path(playback).is_file():
+            self.set_playback(Path(playback))
+        else:
+            self.set_playback(None)
+        batch = state.get("batch")
+        self.batch_list.delete(0, END)
+        if isinstance(batch, list):
+            for item in batch:
+                if isinstance(item, str) and Path(item).is_file():
+                    self.batch_list.insert(END, item)
+            selected = state.get("selected_batch")
+            if isinstance(selected, str):
+                for index, item in enumerate(self.batch_list.get(0, END)):
+                    if item == selected:
+                        self.batch_list.selection_set(index)
+                        self.batch_list.see(index)
+                        break
+        try:
+            range_mode = str(state.get("range_mode") or "full")
+            self._restore_range_pending = {
+                "mode": range_mode if range_mode in ("full", "selection") else "full",
+                "start": float(state.get("range_start") or 0.0),
+                "end": float(state.get("range_end") or 0.0),
+            }
+        except (TypeError, ValueError):
+            self._restore_range_pending = None
 
     def _waveform_worker(self, path: Path) -> None:
         try:
@@ -990,6 +1069,7 @@ class ProductionTab:
             self.range_end = self.duration
         self._update_range_readout()
         self._draw_waveform()
+        self._schedule_workspace_save()
 
     def _wave_press(self, event) -> None:
         if self.duration <= 0:
@@ -1013,6 +1093,7 @@ class ProductionTab:
     def _wave_release(self, event) -> None:
         self._wave_drag(event)
         self.drag_start_x = None
+        self._schedule_workspace_save()
 
     def _x_to_time(self, x: float) -> float:
         width = max(1, self.waveform.winfo_width())
@@ -1262,9 +1343,22 @@ class ProductionTab:
         if self.media_path == path:
             self.duration = float(duration)
             self.peaks = list(peaks)
-            self.range_start = 0.0
-            self.range_end = self.duration
-            self.range_mode.set("full")
+            pending = self._restore_range_pending
+            self._restore_range_pending = None
+            if isinstance(pending, dict):
+                mode = pending.get("mode", "full")
+                start = max(0.0, min(self.duration, float(pending.get("start") or 0.0)))
+                end = max(0.0, min(self.duration, float(pending.get("end") or 0.0)))
+                if mode == "selection" and end > start:
+                    self.range_mode.set("selection")
+                    self.range_start, self.range_end = start, end
+                else:
+                    self.range_mode.set("full")
+                    self.range_start, self.range_end = 0.0, self.duration
+            else:
+                self.range_start = 0.0
+                self.range_end = self.duration
+                self.range_mode.set("full")
             self._update_range_readout()
             self._draw_waveform()
             self.set_status(t("ready"))

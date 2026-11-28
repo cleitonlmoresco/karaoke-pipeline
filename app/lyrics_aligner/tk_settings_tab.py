@@ -276,6 +276,27 @@ def normalize_settings(raw: Any) -> dict[str, Any]:
         raise ValueError(
             t("err_even_dimensions")
         )
+    # As margens nunca podem consumir a tela inteira: sobra area para o texto.
+    max_margin_h = max(0, int(output["width"]) // 2 - 1)
+    max_margin_v = max(0, int(output["height"]) // 2 - 1)
+    if karaoke["margin_h"] > max_margin_h:
+        raise ValueError(
+            t(
+                "margin_h_limit",
+                limit=max_margin_h,
+                width=output["width"],
+                height=output["height"],
+            )
+        )
+    if karaoke["margin_v"] > max_margin_v:
+        raise ValueError(
+            t(
+                "margin_v_limit",
+                limit=max_margin_v,
+                width=output["width"],
+                height=output["height"],
+            )
+        )
 
     burn = settings["burn"]
     if burn["preset"] not in _BURN_PRESETS:

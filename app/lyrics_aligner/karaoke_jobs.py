@@ -200,6 +200,12 @@ def validate_profile_values(
     if "fps" in output:
         normalized["output"]["fps"] = _validated_fps(output["fps"])
 
+    # Limites de margem derivados da resolucao programada no perfil.
+    width = _as_int(output.get("width", 1920), "Largura")
+    height = _as_int(output.get("height", 1080), "Altura")
+    max_margin_h = max(0, width // 2 - 1)
+    max_margin_v = max(0, height // 2 - 1)
+
     karaoke = settings.get("karaoke") or {}
     if not isinstance(karaoke, Mapping):
         raise ValueError("A secao 'karaoke' do perfil deve ser um objeto JSON.")
@@ -212,7 +218,25 @@ def validate_profile_values(
         normalized["karaoke"]["font_size"] = _validated_font_size(karaoke["font_size"])
     for key in _MARGIN_KEYS:
         if key in karaoke:
-            normalized["karaoke"][key] = _as_non_negative(karaoke[key], f"Margem '{key}'")
+            value = _as_non_negative(karaoke[key], f"Margem '{key}'")
+            if key == "margin_h" and value > max_margin_h:
+                raise ValueError(
+                    f"Margem horizontal acima do maximo para {width}x{height}: "
+                    f"{max_margin_h} px."
+                )
+            if key == "margin_v" and value > max_margin_v:
+                raise ValueError(
+                    f"Margem vertical acima do maximo para {width}x{height}: "
+                    f"{max_margin_v} px."
+                )
+            normalized["karaoke"][key] = value
+    left = normalized["karaoke"].get("margin_l")
+    right = normalized["karaoke"].get("margin_r")
+    if left is not None and right is not None and left + right >= width:
+        raise ValueError(
+            f"Margens horizontais ({int(left)}+{int(right)}) nao cabem na "
+            f"resolucao {width} px."
+        )
     return normalized
 
 

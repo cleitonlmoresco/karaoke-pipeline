@@ -34,6 +34,7 @@ from typing import Any, Mapping
 from . import i18n as i18n_module
 from . import profiles_api
 from . import settings as settings_module
+from . import workspace as workspace_module
 from .i18n import available_languages, language_label, mark, t
 from .platform_paths import application_data_root
 from .project_context import ProjectContext
@@ -120,6 +121,13 @@ class VilmTkApp:
         self._lyrics = ""
         self._project_items: dict[str, object] = {}
 
+        # Estado de trabalho por projeto: restaurado ao abrir e salvo ao fechar
+        # (e apos mudancas relevantes, com debounce).  Fica no app data; nunca
+        # dentro da pasta do projeto.
+        self._workspace = workspace_module.load_workspace()
+        self._workspace_save_after = None
+        self._restoring_workspace = False
+
         # Escala visual capturada ANTES de geometry/tema: os tamanhos BASE das
         # named fonts sao guardados aqui, sem acumular sobre valores escalados.
         # Nenhuma chave nova em settings.json e nenhum controle manual de zoom.
@@ -153,7 +161,8 @@ class VilmTkApp:
         self._register_language_hook()
         # A janela ja existe: so agora inscreve o debounce de <Configure>.
         self.ui_scale.bind_root()
-        self.root.after(100, self._poll_events)
+        self._restore_workspace()
+        self._poll_after = self.root.after(100, self._poll_events)
 
     # ---- funil unico de idioma ------------------------------------------
     def _register_language_hook(self) -> None:
@@ -346,7 +355,19 @@ class VilmTkApp:
         self.project_box = ttk.Combobox(
             header, state="readonly", width=34, values=names
         )
-        if names:
+        self._restore_project_display = None
+        saved_project = self._workspace.get("last_project")
+        if saved_project:
+            for display, info in self._project_items.items():
+                try:
+                    if workspace_module.project_key(info.path) == saved_project:
+                        self._restore_project_display = display
+                        break
+                except (OSError, ValueError):
+                    continue
+        if self._restore_project_display:
+            self.project_box.set(self._restore_project_display)
+        elif names:
             self.project_box.current(0)
         self.project_box.bind("<<ComboboxSelected>>", self._on_project_selected)
         mark(self.project_box, "header_project")
@@ -388,6 +409,12 @@ class VilmTkApp:
         info = self._project_items.get(str(self.project_box.get()))
         if info is None:
             return
+        # Salva o estado do projeto que esta sendo deixado antes de trocar.
+        try:
+            self._workspace = self._capture_workspace()
+            workspace_module.save_workspace(self._workspace)
+        except Exception:
+            pass
         try:
             self.project_context.activate(info.path)
         except (ValueError, FileNotFoundError, OSError) as exc:
@@ -406,6 +433,9 @@ class VilmTkApp:
                 scene.bind_project(info.path)
             except Exception:
                 pass
+        # Retoma midia/faixa/lote/cues do projeto escolhido.
+        self._restore_project_state(info, load_defaults=True)
+        self.schedule_workspace_save()
 
     def _on_profile_selected(self, _event=None) -> None:
         self.set_active_profile(str(self.profile_box.get()))
@@ -448,6 +478,7 @@ class VilmTkApp:
             self._ensure_scene()
         elif selected == str(self.tab_audio):
             self._ensure_audio()
+        self.schedule_workspace_save()
 
     # ---- construcao eager ----------------------------------------------
     def _build_eager_tabs(self) -> None:
@@ -520,6 +551,12 @@ class VilmTkApp:
             from .tk_scene_tab import SceneTab
 
             self.scene_tab = SceneTab(self, self.tab_scene)
+            active = self.project_context.active_dir
+            if active is not None:
+                try:
+                    self.scene_tab._scene_bind_project(active)
+                except Exception:
+                    pass
         return self.scene_tab
 
     def _ensure_audio(self):
@@ -583,7 +620,10 @@ class VilmTkApp:
                         continue
         except queue.Empty:
             pass
-        self.root.after(100, self._poll_events)
+        try:
+            self._poll_after = self.root.after(100, self._poll_events)
+        except Exception:
+            self._poll_after = None
 
     # ---- atalhos globais com guarda de aba ativa -----------------------
     def _setup_shortcuts(self) -> None:
@@ -882,7 +922,146 @@ class VilmTkApp:
                 except Exception:
                     pass
 
+    # ---- workspace por projeto -----------------------------------------
+    def _current_project_key(self) -> str | None:
+        active = self.project_context.active_dir
+        if active is None:
+            return None
+        try:
+            return workspace_module.project_key(active)
+        except (OSError, ValueError):
+            return None
+
+    def schedule_workspace_save(self) -> None:
+        """Debounce: salva o estado de trabalho sem travar a interacao."""
+        if self._restoring_workspace:
+            return
+        try:
+            if self._workspace_save_after is not None:
+                self.root.after_cancel(self._workspace_save_after)
+        except Exception:
+            pass
+        try:
+            self._workspace_save_after = self.root.after(900, self._save_workspace)
+        except Exception:
+            self._workspace_save_after = None
+
+    def _capture_project_state(self) -> dict:
+        state: dict = {}
+        cue = self.cue_editor_tab
+        if cue is not None:
+            try:
+                state["cue"] = cue.export_state()
+            except Exception:
+                pass
+        production = self.production_tab
+        if production is not None:
+            try:
+                state["production"] = production.export_state()
+            except Exception:
+                pass
+        return state
+
+    def _capture_workspace(self) -> dict:
+        data = dict(self._workspace)
+        projects = dict(data.get("projects") or {})
+        key = self._current_project_key()
+        if key:
+            current = dict(projects.get(key) or {})
+            current.update(self._capture_project_state())
+            projects[key] = current
+        data["projects"] = projects
+        data["last_project"] = key
+        try:
+            data["active_tab"] = int(self.notebook.index(self.notebook.select()))
+        except Exception:
+            data["active_tab"] = int(data.get("active_tab") or 0)
+        return data
+
+    def _save_workspace(self) -> None:
+        self._workspace_save_after = None
+        try:
+            self._workspace = self._capture_workspace()
+            workspace_module.save_workspace(self._workspace)
+        except Exception as exc:
+            try:
+                self.log(f"Falha ao salvar estado de trabalho: {exc}")
+            except Exception:
+                pass
+
+    def _restore_project_state(self, info, *, load_defaults: bool = True) -> None:
+        try:
+            key = workspace_module.project_key(info.path)
+        except (OSError, ValueError):
+            return
+        state = (self._workspace.get("projects") or {}).get(key) or {}
+        if not isinstance(state, dict):
+            state = {}
+        cue = self.cue_editor_tab
+        if cue is not None:
+            cue_state = state.get("cue")
+            if not isinstance(cue_state, dict) or not cue_state.get("srt"):
+                srt = self.project_context.srt()
+                if load_defaults and srt is not None and Path(srt).is_file():
+                    cue_state = {"srt": str(srt), "selected": []}
+            if isinstance(cue_state, dict) and cue_state.get("srt"):
+                cue.restore_state(cue_state)
+        production_state = state.get("production")
+        if isinstance(production_state, dict) and any(
+            production_state.get(key)
+            for key in ("media", "playback", "batch")
+        ):
+            if self.production_tab is None:
+                self._ensure_production()
+            self.production_tab.restore_state(production_state)
+        elif self.production_tab is not None:
+            self.production_tab.restore_state({})
+
+    def _restore_workspace(self) -> None:
+        """Retoma projeto, aba e estado das abas salvos na ultima sessao."""
+        self._restoring_workspace = True
+        try:
+            info = None
+            display = getattr(self, "_restore_project_display", None)
+            if display:
+                info = self._project_items.get(display)
+            if info is not None:
+                try:
+                    self.project_context.activate(info.path)
+                    self.emit("project_activated", str(info.path))
+                except (ValueError, FileNotFoundError, OSError) as exc:
+                    self.log(f"Nao foi possivel retomar o projeto: {exc}")
+                    info = None
+            if info is not None:
+                self._restore_project_state(info)
+            try:
+                index = int(self._workspace.get("active_tab") or 0)
+                if 0 <= index < len(self.notebook.tabs()):
+                    self.notebook.select(index)
+                    self._on_tab_changed()
+            except Exception:
+                pass
+        finally:
+            self._restoring_workspace = False
+
     def _on_close(self) -> None:
+        try:
+            if self._workspace_save_after is not None:
+                self.root.after_cancel(self._workspace_save_after)
+                self._workspace_save_after = None
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_poll_after", None) is not None:
+                self.root.after_cancel(self._poll_after)
+                self._poll_after = None
+        except Exception:
+            pass
+        try:
+            if self.cue_editor_tab is not None:
+                self.cue_editor_tab.shutdown()
+        except Exception:
+            pass
         try:
             geo = self.root.geometry().split("+")[0]
             if "x" in geo:
@@ -891,6 +1070,11 @@ class VilmTkApp:
                     {"window_width": int(w), "window_height": int(h)},
                     self.settings_path,
                 )
+        except Exception:
+            pass
+        try:
+            self._restoring_workspace = False
+            self._save_workspace()
         except Exception:
             pass
         self.root.destroy()

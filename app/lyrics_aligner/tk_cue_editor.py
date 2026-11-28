@@ -88,6 +88,7 @@ class CueEditorTab:
         self._workers_lock = threading.Lock()
         self._pump_alive = False
         self._pump_starts = 0
+        self._pump_after = None
         self._build()
         # One permanent pump chain per instance.  The queues are never
         # replaced, so a second Play click can never leave two pumps alive.
@@ -320,7 +321,7 @@ class CueEditorTab:
             return
         self._pump_alive = True
         self._pump_starts += 1
-        self.parent.after(40, self._pump_status)
+        self._pump_after = self.parent.after(40, self._pump_status)
 
     def _pump_status(self) -> None:
         """Single GUI-thread drain for every worker hand-off queue.
@@ -370,11 +371,29 @@ class CueEditorTab:
         finally:
             try:
                 if self.parent.winfo_exists():
-                    self.parent.after(40, self._pump_status)
+                    self._pump_after = self.parent.after(40, self._pump_status)
                 else:
                     self._pump_alive = False
+                    self._pump_after = None
             except Exception:
                 self._pump_alive = False
+                self._pump_after = None
+
+    def shutdown(self) -> None:
+        """Cancela timers da instancia antes de destruir a janela."""
+        self._pump_alive = False
+        try:
+            if self._pump_after is not None:
+                self.parent.after_cancel(self._pump_after)
+        except Exception:
+            pass
+        self._pump_after = None
+        try:
+            if self._clear_timer is not None:
+                self.parent.after_cancel(self._clear_timer)
+        except Exception:
+            pass
+        self._clear_timer = None
 
     def _selected_indices(self) -> list[int]:
         """Validated, sorted, de-duplicated 0-based indices from the selection."""
@@ -437,6 +456,60 @@ class CueEditorTab:
         self._push_undo()
         self.cues = list(cues)
         self._refresh()
+        self._schedule_workspace_save()
+
+    def _schedule_workspace_save(self) -> None:
+        scheduler = getattr(self.app, "schedule_workspace_save", None)
+        if callable(scheduler):
+            try:
+                scheduler()
+            except Exception:
+                pass
+
+    def export_state(self) -> dict:
+        """Retomada: SRT em uso e indices selecionados (0-based)."""
+        selected: list[int] = []
+        for iid in self.tree.selection():
+            try:
+                index = int(iid) - 1
+            except (TypeError, ValueError):
+                continue
+            if 0 <= index < len(self.cues):
+                selected.append(index)
+        return {
+            "srt": self._autosave_path(),
+            "selected": sorted(selected),
+        }
+
+    def restore_state(self, state: dict) -> None:
+        """Carrega o SRT salvo e reaplica a selecao, sem pedir arquivo."""
+        if not isinstance(state, dict):
+            return
+        srt = state.get("srt")
+        if isinstance(srt, str) and Path(srt).is_file():
+            try:
+                text = Path(srt).read_text(encoding="utf-8-sig")
+                cues = self._parse_srt(text)
+                if cues:
+                    self.srt_path = srt
+                    self.cues = list(cues)
+                    self._refresh()
+            except Exception as exc:
+                self._log(f"Falha ao restaurar SRT: {exc}")
+        selected = state.get("selected")
+        if isinstance(selected, list):
+            iids = [
+                str(int(index) + 1)
+                for index in selected
+                if isinstance(index, int) and 0 <= index < len(self.cues)
+            ]
+            if iids:
+                try:
+                    self.tree.selection_set(iids)
+                    self.tree.activate(iids[0])
+                    self.tree.see(iids[0])
+                except Exception:
+                    pass
 
     def _push_undo(self) -> None:
         self._undo_stack.append([Cue(c.text, c.start, c.end) for c in self.cues])
@@ -1147,6 +1220,7 @@ class CueEditorTab:
             return
         try:
             self._write_srt(path)
+            self._schedule_workspace_save()
         except Exception:
             pass
 

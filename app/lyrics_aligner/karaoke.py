@@ -695,6 +695,17 @@ def render_karaoke_ass(
     validate_karaoke_style(style)
     if play_res_x <= 0 or play_res_y <= 0:
         raise ValueError("A resolução do ASS deve ser positiva.")
+    # Defesa em profundidade: margens nao podem consumir a tela inteira.
+    if style.margin_l + style.margin_r >= play_res_x:
+        raise ValueError(
+            f"Margens horizontais ({style.margin_l}+{style.margin_r}) nao cabem "
+            f"na resolucao {play_res_x} px."
+        )
+    if 2 * style.margin_v >= play_res_y:
+        raise ValueError(
+            f"Margem vertical {style.margin_v} nao cabe na resolucao "
+            f"{play_res_y} px (maximo {play_res_y // 2 - 1})."
+        )
     title = " ".join(title.split()) or "Vilm Karaoke"
     font_name = normalize_font_cascade(style.font_name)
 
@@ -1083,8 +1094,8 @@ def build_background_command(
         image_path = Path(image)
         if not image_path.is_file():
             raise FileNotFoundError(image_path)
-        # A imagem é estática: entra a 1 fps e o filtro fps=30 duplica os
-        # quadros. Sem isso o PNG é decodificado 25x por segundo à toa.
+        # A imagem é estática: entra a 1 fps e o filtro de FPS escolhido duplica
+        # os quadros. Sem isso o PNG é decodificado 25x por segundo à toa.
         command += ["-loop", "1", "-framerate", "1", "-i", str(image_path)]
         if fit == "cover":
             # Alinha o corte pelo topo: fundos com logotipo no alto (ex.: arte
