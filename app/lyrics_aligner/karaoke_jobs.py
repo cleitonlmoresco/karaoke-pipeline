@@ -650,6 +650,7 @@ def run_project(
     transition_duration: float | None = None,
     make_playback_from_media: bool = False,
     fps: int | None = None,
+    srt_override: Path | None = None,
 ) -> dict:
     warnings: list[str] = []
     report = {"profile": profile_name, "warnings": warnings, "outputs": [], "stats": {}}
@@ -700,7 +701,26 @@ def run_project(
     fingerprint = alignment_fingerprint(media, lyrics_path, profile_name, settings, extras)
     stored_fingerprint = _read_alignment_fingerprint(work)
     has_srt = srt.is_file() and srt.stat().st_size > 0
-    if reuse_alignment and has_srt and stored_fingerprint == fingerprint:
+
+    # SRT editado no Editor de cues tem prioridade sobre cache/alinhamento.
+    override_path = Path(srt_override) if srt_override is not None else None
+    if override_path is not None:
+        if not override_path.is_file() or override_path.stat().st_size <= 0:
+            raise ValueError(f"SRT editado nao encontrado ou vazio: {override_path}")
+        text = override_path.read_text(encoding="utf-8-sig")
+        cues = parse_srt(text)
+        if not cues:
+            raise ValueError(f"SRT editado sem cues validos: {override_path}")
+        try:
+            if override_path.resolve() != srt.resolve():
+                srt.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+        say(f"Usando SRT editado ({len(cues)} versos): {override_path.name}")
+
+    if override_path is not None:
+        pass
+    elif reuse_alignment and has_srt and stored_fingerprint == fingerprint:
         cues = parse_srt(srt.read_text(encoding="utf-8-sig"))
         say(f"Alinhamento reaproveitado ({len(cues)} versos).")
     else:

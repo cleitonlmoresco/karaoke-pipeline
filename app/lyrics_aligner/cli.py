@@ -545,6 +545,10 @@ def build_parser() -> argparse.ArgumentParser:
     make_command.add_argument("--logo", type=Path)
     make_command.add_argument("--background", type=Path)
     make_command.add_argument("--work", type=Path, help="work directory (default: beside output)")
+    make_command.add_argument(
+        "--srt", type=Path,
+        help="SRT editado (Editor de cues) usado no lugar do alinhamento",
+    )
     make_command.add_argument("--realign", action="store_true")
     make_command.add_argument("--scene", type=Path, help="JSON scene with image/text layers")
     make_command.add_argument("--transition", choices=("fade", "dissolve", "wipeleft",
@@ -871,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                 transition_duration=args.transition_duration,
                 make_playback_from_media=args.make_playback,
                 fps=args.fps,
+                srt_override=args.srt,
             )
             if args.scene:
                 scene = load_scene(args.scene)

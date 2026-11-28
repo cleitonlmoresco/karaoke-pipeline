@@ -833,6 +833,11 @@ class ProductionTab:
                         "make", str(media), str(lyrics), "-o", str(output),
                         "--profile", snapshot["profile"], "--work", str(work),
                     ]
+                    # Cues editados no Editor de cues tem prioridade sobre o
+                    # alinhamento automatico do lote.
+                    edited_srt = folder / "saida" / "lyrics.srt"
+                    if edited_srt.is_file() and edited_srt.stat().st_size > 0:
+                        cmd += ["--srt", str(edited_srt)]
                     if title:
                         cmd += ["--title-image", str(title)]
                     if bg and bg.is_file():
