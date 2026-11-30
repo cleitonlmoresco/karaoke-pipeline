@@ -136,8 +136,8 @@ class AudioTab:
 
     def build(self, parent) -> None:
         """Monta o LabelFrame de audio dentro do parent fornecido por DesktopApp."""
-        audio_frame = ttk.LabelFrame(parent, text=t("audio_title"), padding=8)
-        self._register_text(audio_frame, "audio_title")
+        audio_frame = ttk.LabelFrame(parent, text=t("audio_prep_title"), padding=8)
+        self._register_text(audio_frame, "audio_prep_title")
         self.audio_frame = audio_frame
         audio_frame.pack(fill=X, pady=(10, 0))
 
@@ -154,21 +154,25 @@ class AudioTab:
         arow2 = ttk.Frame(audio_frame)
         arow2.pack(fill=X, pady=(6, 0))
         self._button(arow2, "instrumental_button", self._audio_instrumental).pack(side=LEFT)
-        self._button(arow2, "voice_plus", lambda: self._audio_voice(1.6)).pack(
-            side=LEFT, padx=4)
-        self._button(arow2, "voice_minus", lambda: self._audio_voice(0.6)).pack(side=LEFT)
         self._button(arow2, "reduce_noise", self._audio_denoise).pack(side=LEFT, padx=4)
         self._button(arow2, "normalize_enhance", self._audio_enhance).pack(side=LEFT)
+        self._register_text(
+            ttk.Label(arow2, text=t("audio_prep_hint")), "audio_prep_hint"
+        ).pack(side=LEFT, padx=(14, 0))
 
         # Campos editaveis: valores padrao ficam em _audio_defaults() e nunca
         # sao gravados em profiles.json.
         defaults_audio = _audio_defaults()
         arow3 = ttk.Frame(audio_frame)
         arow3.pack(fill=X, pady=(6, 0))
+        # Ganhos de voz/musica continuam existindo apenas como defaults das
+        # ferramentas antigas; o ajuste por faixa agora e na mixagem abaixo.
+        self.audio_voice_gain_var = StringVar(
+            value=str(defaults_audio["voice_gain"]))
+        self.audio_music_gain_var = StringVar(
+            value=str(defaults_audio["music_gain"]))
         fields = (
             ("audio_denoise", "audio_denoise_var", "denoise", 6),
-            ("audio_voice_gain", "audio_voice_gain_var", "voice_gain", 6),
-            ("audio_music_gain", "audio_music_gain_var", "music_gain", 6),
             ("audio_lufs", "audio_lufs_var", "lufs", 7),
         )
         for key, attr, default_key, width in fields:
