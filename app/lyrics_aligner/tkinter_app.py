@@ -1007,6 +1007,7 @@ class VilmTkApp:
         if key:
             current = dict(projects.get(key) or {})
             current.update(self._capture_project_state())
+            current = self._sanitize_project_state(current, key)
             projects[key] = current
         data["projects"] = projects
         data["last_project"] = key
@@ -1027,6 +1028,45 @@ class VilmTkApp:
             except Exception:
                 pass
 
+    @staticmethod
+    def _path_under(path, root) -> bool:
+        """True when ``path`` is inside the project folder ``root``."""
+        try:
+            Path(str(path)).resolve().relative_to(Path(str(root)).resolve())
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _sanitize_project_state(self, state, project_path) -> dict:
+        """Drop media/playback/batch/cue paths that belong to another project."""
+        if not isinstance(state, dict):
+            return {}
+        cleaned = dict(state)
+        production = cleaned.get("production")
+        if isinstance(production, dict):
+            production = dict(production)
+            media = production.get("media")
+            if media and not self._path_under(media, project_path):
+                production.pop("media", None)
+            playback = production.get("playback")
+            if playback and not self._path_under(playback, project_path):
+                production.pop("playback", None)
+            batch = production.get("batch")
+            if isinstance(batch, list):
+                production["batch"] = [
+                    item for item in batch
+                    if isinstance(item, str) and self._path_under(item, project_path)
+                ]
+            cleaned["production"] = production
+        cue = cleaned.get("cue")
+        if isinstance(cue, dict):
+            cue = dict(cue)
+            srt = cue.get("srt")
+            if srt and not self._path_under(srt, project_path):
+                cue.pop("srt", None)
+            cleaned["cue"] = cue
+        return cleaned
+
     def _restore_project_state(self, info, *, load_defaults: bool = True) -> None:
         try:
             key = workspace_module.project_key(info.path)
@@ -1035,6 +1075,8 @@ class VilmTkApp:
         state = (self._workspace.get("projects") or {}).get(key) or {}
         if not isinstance(state, dict):
             state = {}
+        # Nunca aceitar midia/playback/cues de outro projeto no mesmo slot.
+        state = self._sanitize_project_state(state, info.path)
         cue = self.cue_editor_tab
         if cue is not None:
             cue_state = state.get("cue")
