@@ -237,7 +237,7 @@ class AudioTab:
             "file": "mix_file", "role": "mix_role", "gain": "mix_gain",
             "mute": "mix_mute", "solo": "mix_solo", "norm": "mix_normalize",
         }
-        widths = {"file": 280, "role": 100, "gain": 70,
+        widths = {"file": 280, "role": 130, "gain": 70,
                   "mute": 48, "solo": 48, "norm": 78}
         self.mix_tree = ttk.Treeview(
             table, columns=columns, show="headings", height=6,
@@ -259,7 +259,7 @@ class AudioTab:
         self.mix_role_label.pack(side=LEFT)
         self.mix_role_var = StringVar(value=self._mix_role_display("outro"))
         self.mix_role_box = ttk.Combobox(
-            edit, state="readonly", width=14, textvariable=self.mix_role_var,
+            edit, state="readonly", width=18, textvariable=self.mix_role_var,
             values=[self._mix_role_display(role) for role in ROLES],
         )
         self.mix_role_box.pack(side=LEFT, padx=4)
