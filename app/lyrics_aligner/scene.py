@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .publish import atomic_mp4_path
 from .subtitles import ass_color, format_ass_timestamp
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
@@ -81,7 +82,13 @@ def validate_scene(scene: dict) -> list[str]:
                 warnings.append(f"Camada {index}: arquivo nao encontrado: {path}")
             x = float(layer.get("x", 0)); y = float(layer.get("y", 0))
             w = float(layer.get("w", width)); h = float(layer.get("h", height))
-            if x < sx1 or y < sy1 or x + w > sx2 or y + h > sy2:
+            full_frame = (
+                abs(x) <= 1 and abs(y) <= 1
+                and w >= width * 0.98 and h >= height * 0.98
+            )
+            if not full_frame and (
+                x < sx1 or y < sy1 or x + w > sx2 or y + h > sy2
+            ):
                 warnings.append(
                     f"Camada {index}: fora da area segura "
                     f"(x={x:.0f}, y={y:.0f}, {w:.0f}x{h:.0f}; "
@@ -236,7 +243,11 @@ def compile_scene(*, scene: dict, video: Path, output: Path, work: Path,
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,"
             f"setsar=1,fps={fps}[base]"
         )
-        last = "[base]"
+    else:
+        # Mesmo com a resolucao correta, normaliza o fps: sem isso o video
+        # final herdaria a taxa da origem (ex.: 25 fps) em vez dos 30 do perfil.
+        filters.append(f"[0:v:0]fps={fps}[base]")
+    last = "[base]"
 
     for index, layer in enumerate(layers, 1):
         start = float(layer.get("start", 0))
@@ -315,11 +326,12 @@ def compile_scene(*, scene: dict, video: Path, output: Path, work: Path,
     if not filters and video == output:
         return output
     if not filters:
-        command += ["-i", str(video), "-map", "0:v:0"]
-        if audio:
-            command += ["-map", audio]
-        command += ["-c", "copy", "-movflags", "+faststart", str(output)]
-        _run(command)
+        with atomic_mp4_path(output) as tmp_output:
+            command += ["-i", str(video), "-map", "0:v:0"]
+            if audio:
+                command += ["-map", audio]
+            command += ["-c", "copy", "-movflags", "+faststart", str(tmp_output)]
+            _run(command)
         return output
 
     if audio:
@@ -327,10 +339,11 @@ def compile_scene(*, scene: dict, video: Path, output: Path, work: Path,
     command += ["-filter_complex", ";".join(filters), "-map", last]
     if audio:
         command += ["-map", "[aout]"]
-    command += ["-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-                "-movflags", "+faststart", str(output)]
-    _run(command, cwd=work)
+    with atomic_mp4_path(output) as tmp_output:
+        command += ["-c:v", "libx264", "-preset", "medium", "-crf", "18",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                    "-movflags", "+faststart", str(tmp_output)]
+        _run(command, cwd=work)
     return output
 
 

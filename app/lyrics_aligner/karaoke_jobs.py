@@ -23,7 +23,7 @@ from .karaoke import (
 )
 from .models import Cue
 from .pipeline import align_to_srt
-from .publish import burn_subtitles, find_ffmpeg
+from .publish import atomic_mp4_path, burn_subtitles, find_ffmpeg
 from .srt import parse_srt, render_srt
 from .sync import build_audio_time_map
 
@@ -57,9 +57,10 @@ _MARGIN_KEYS = ("margin_h", "margin_v", "margin_l", "margin_r")
 
 ALIGNMENT_FINGERPRINT_VERSION = 1
 ALIGNMENT_FINGERPRINT_FILE = "alignment-fingerprint.json"
+RENDER_CACHE_VERSION = 1
 QC_UNAVAILABLE_WARNING = (
-    "QC indisponivel: alignment-debug.json ausente/ilegivel; "
-    "canto sem legenda nao foi avaliado."
+    "QC de canto indisponivel: alignment-debug.json ausente/ilegivel; "
+    "o SRT foi validado por cues."
 )
 
 
@@ -109,6 +110,107 @@ def _canonical_json(payload: Any) -> str:
     """JSON estavel para hashing (chaves ordenadas, sem espacos)."""
     return json.dumps(payload, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":"))
+
+
+def _file_fingerprint(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        stat = Path(path).stat()
+        return {
+            "path": str(Path(path).resolve()),
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+    except OSError:
+        return {"path": str(path), "size": None, "mtime_ns": None}
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _scene_fingerprint(scene: dict | None, base_dir: Path) -> dict | None:
+    if not scene:
+        return None
+    payload = dict(scene)
+    layers = []
+    for layer in scene.get("layers", []):
+        item = dict(layer) if isinstance(layer, dict) else {"value": layer}
+        file_name = item.get("file")
+        if file_name:
+            path = Path(str(file_name))
+            if not path.is_absolute():
+                path = Path(base_dir) / path
+            item["file_fingerprint"] = _file_fingerprint(path)
+        layers.append(item)
+    payload["layers"] = layers
+    return payload
+
+
+def render_cache_key(*, profile: str, settings: dict, media: Path,
+                     background_image: Path | None, ass: Path,
+                     scene: dict | None, playback: Path | None = None) -> str:
+    """Chave estavel do render (midia, fundo, perfil, ASS, fps, cena, logo).
+
+    O logo nao entra na chave porque so e aplicado no final; mudar apenas o
+    logo reaproveita o karaoke ja queimado. A cena entra porque e composta
+    antes da letra.
+    """
+    output = settings.get("output") or {}
+    background = settings.get("background") or {}
+    burn = settings.get("burn") or {}
+    payload = {
+        "version": RENDER_CACHE_VERSION,
+        "profile": profile,
+        "media": _file_fingerprint(media),
+        "background_image": _file_fingerprint(background_image),
+        "background": {
+            "type": background.get("type"),
+            "color": background.get("color"),
+            "fit": background.get("fit"),
+        },
+        "output": {
+            "width": output.get("width"),
+            "height": output.get("height"),
+            "fps": output.get("fps"),
+            "audio_rate": output.get("audio_rate"),
+        },
+        "burn": {"preset": burn.get("preset"), "crf": burn.get("crf")},
+        "ass_sha256": _sha256_file(ass),
+        "scene": _scene_fingerprint(scene, Path(media).parent),
+        "playback": _file_fingerprint(playback),
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:24]
+
+
+def prune_render_cache(cache_dir: Path, *, max_entries: int = 30,
+                       max_bytes: int = 20 * 1024**3) -> None:
+    """Mantem o cache limitado por quantidade e por tamanho total."""
+    cache_dir = Path(cache_dir)
+    if not cache_dir.is_dir():
+        return
+    try:
+        files = sorted(
+            (p for p in cache_dir.glob("*.mp4") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    total = sum(p.stat().st_size for p in files)
+    for index, path in enumerate(files):
+        if index < max_entries and total <= max_bytes:
+            break
+        try:
+            total -= path.stat().st_size
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 def _as_int(value: Any, label: str) -> int:
@@ -398,13 +500,90 @@ def make_style(
     )
 
 
+def validate_cues(cues: list[Cue], *, min_duration: float = 0.5,
+                  max_duration: float = 10.0) -> dict:
+    """Valida o SRT por cues: ordem, sobreposicao, duracao e repeticao.
+
+    Avisa sempre (nunca bloqueia); os avisos entram no ``qc.json`` inclusive
+    quando o alinhamento automatico foi pulado por um SRT editado.
+    """
+    warnings: list[str] = []
+    stats: dict[str, Any] = {
+        "srt_cues": len(cues),
+        "srt_out_of_order": 0,
+        "srt_overlaps": 0,
+        "srt_short": 0,
+        "srt_long": 0,
+        "srt_repeated": 0,
+        "srt_invalid": 0,
+    }
+    previous: Cue | None = None
+    for index, cue in enumerate(cues, 1):
+        if cue.end <= cue.start:
+            warnings.append(
+                f"SRT cue {index}: fim <= inicio "
+                f"({cue.start:.3f}s - {cue.end:.3f}s)."
+            )
+            stats["srt_invalid"] += 1
+            continue
+        duration = cue.end - cue.start
+        if duration < min_duration:
+            warnings.append(
+                f"SRT cue {index}: duracao {duration:.2f}s abaixo de "
+                f"{min_duration:.1f}s."
+            )
+            stats["srt_short"] += 1
+        if duration > max_duration:
+            warnings.append(
+                f"SRT cue {index}: duracao {duration:.2f}s acima de "
+                f"{max_duration:.1f}s."
+            )
+            stats["srt_long"] += 1
+        if previous is not None:
+            if cue.start < previous.start:
+                warnings.append(
+                    f"SRT cue {index}: inicio {cue.start:.3f}s anterior ao "
+                    f"cue {index - 1} ({previous.start:.3f}s)."
+                )
+                stats["srt_out_of_order"] += 1
+            if cue.start < previous.end - 0.001:
+                warnings.append(
+                    f"SRT cue {index}: sobreposicao com o cue {index - 1} "
+                    f"({previous.end:.3f}s > {cue.start:.3f}s)."
+                )
+                stats["srt_overlaps"] += 1
+            if cue.text.strip() == previous.text.strip():
+                gap = cue.start - previous.end
+                duplicate = gap <= 0.01 or (
+                    abs(cue.start - previous.start) <= 0.05
+                    and abs(cue.end - previous.end) <= 0.05
+                )
+                if duplicate:
+                    warnings.append(
+                        f"SRT cue {index}: repeticao ambigua de "
+                        f"'{cue.text.strip()[:40]}' (intervalo {gap:.2f}s)."
+                    )
+                    stats["srt_repeated"] += 1
+        previous = cue
+    return {"warnings": warnings, "stats": stats}
+
+
 def qc_report(cues: list[Cue], debug_json: Path | None, *, min_vocal: float = 1.2) -> dict:
-    """Preflight: canta sem legenda, pausas instrumentais e texto repetido.
+    """Preflight: SRT, canto sem legenda, pausas instrumentais e repeticao.
 
     Usa as unidades de transcricao salvas pelo alinhador (quando disponiveis).
+    Sem ``alignment-debug.json`` o QC continua com a validacao por cues.
     """
-    stats: dict[str, Any] = {"cues": len(cues), "qc_available": False}
-    unavailable = {"warnings": [QC_UNAVAILABLE_WARNING], "stats": stats}
+    stats: dict[str, Any] = {
+        "cues": len(cues),
+        "qc_available": False,
+        "qc_source": "cues",
+        "srt_qc": True,
+    }
+    cue_qc = validate_cues(cues)
+    stats.update(cue_qc["stats"])
+    warnings: list[str] = list(cue_qc["warnings"])
+    unavailable = {"warnings": [QC_UNAVAILABLE_WARNING] + warnings, "stats": stats}
     if debug_json is None or not Path(debug_json).is_file():
         return unavailable
     try:
@@ -419,7 +598,7 @@ def qc_report(cues: list[Cue], debug_json: Path | None, *, min_vocal: float = 1.
         # canto sem legenda.  Nao marcar QC como disponivel com zero unidades.
         return unavailable
     stats["qc_available"] = True
-    warnings: list[str] = []
+    stats["qc_source"] = "alignment"
     stats["transcript_units"] = len(units)
 
     bare: list[tuple[float, float, str]] = []
@@ -474,6 +653,44 @@ def probe_duration(path: str | Path) -> float:
     return float(out.strip())
 
 
+def probe_audio_rate(path: str | Path) -> int | None:
+    """Taxa de amostragem do primeiro stream de audio, se disponivel."""
+    ffprobe = TOOLS / "ffprobe.exe" if (TOOLS / "ffprobe.exe").is_file() else "ffprobe"
+    try:
+        out = subprocess.check_output(
+            [str(ffprobe), "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=sample_rate",
+             "-of", "default=nk=1:nw=1", str(path)], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    try:
+        return int(out.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def probe_fps(path: str | Path) -> float | None:
+    """FPS medio do primeiro stream de video, ou ``None`` se nao for possivel."""
+    ffprobe = TOOLS / "ffprobe.exe" if (TOOLS / "ffprobe.exe").is_file() else "ffprobe"
+    try:
+        out = subprocess.check_output(
+            [str(ffprobe), "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate",
+             "-of", "default=nk=1:nw=1", str(path)], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    value = out.strip().splitlines()[0].strip() if out.strip() else ""
+    if not value:
+        return None
+    try:
+        if "/" in value:
+            num, den = value.split("/", 1)
+            return float(num) / float(den) if float(den) else None
+        return float(value)
+    except ValueError:
+        return None
+
+
 def srt_last_end(path: str | Path) -> float:
     text = Path(path).read_text(encoding="utf-8-sig")
     ends = []
@@ -492,10 +709,10 @@ def _image_filter(color: str, width: int, height: int, fps: int = 30) -> str:
             f"setsar=1,fps={int(fps)}")
 
 
-def _encode_common(fps: int = 30) -> list[str]:
+def _encode_common(fps: int = 30, audio_rate: int = 44100) -> list[str]:
     return ["-c:v", "libx264", "-preset", "medium", "-crf", "18",
             "-pix_fmt", "yuv420p", "-r", str(int(fps)), "-c:a", "aac", "-b:a", "192k",
-            "-ar", "44100", "-ac", "2"]
+            "-ar", str(int(audio_rate)), "-ac", "2"]
 
 
 def _output_fps(settings: dict) -> int:
@@ -506,6 +723,81 @@ def _output_fps(settings: dict) -> int:
     """
     output = settings.get("output") or {}
     return _validated_fps(output.get("fps", 30))
+
+
+def _resolve_asset(name: str | Path, *bases: Path) -> Path | None:
+    """Resolve um asset relativo do perfil contra as pastas do projeto."""
+    candidate = Path(name)
+    if candidate.is_absolute():
+        return candidate if candidate.is_file() else None
+    for base in bases:
+        try:
+            path = Path(base) / candidate
+        except TypeError:
+            continue
+        if path.is_file():
+            return path
+    return candidate if candidate.is_file() else None
+
+
+def prepare_logo_asset(logo: Path, work: Path, width: int, height: int,
+                       background: str = "#FFF3E8") -> tuple[Path, list[str]]:
+    """Garante logo com alpha real, achatado no creme do outro.
+
+    PNG com alpha real e composto sobre a cor de fundo; PNG opaco (alpha
+    falso/xadrez embutido) e recusado e o fallback ``LOGO IBUC creme.png``
+    ao lado e usado quando existir. Devolve o caminho pronto e avisos.
+    """
+    notes: list[str] = []
+    logo = Path(logo)
+    try:
+        from PIL import Image
+    except ImportError:
+        return logo, ["Pillow ausente: logo usado sem validacao de alpha."]
+    try:
+        image = Image.open(logo)
+    except Exception as exc:
+        notes.append(f"Logo invalido ({logo.name}): {exc}")
+        return logo, notes
+
+    has_alpha = "A" in image.getbands() or "transparency" in image.info
+    real_alpha = False
+    if has_alpha:
+        rgba = image.convert("RGBA")
+        try:
+            low, _high = rgba.getchannel("A").getextrema()
+            real_alpha = low < 255
+        except (OSError, ValueError):
+            real_alpha = False
+        if not real_alpha:
+            notes.append(f"Logo sem alpha real (canal opaco): {logo.name}.")
+    else:
+        notes.append(f"Logo sem canal alpha: {logo.name}.")
+
+    if not real_alpha:
+        fallback = logo.with_name("LOGO IBUC creme.png")
+        try:
+            same = fallback.resolve() == logo.resolve()
+        except OSError:
+            same = False
+        if fallback.is_file() and not same:
+            notes.append(f"Usando fallback de logo: {fallback.name}.")
+            return fallback, notes
+        notes.append("Sem fallback de logo; usando o arquivo como esta.")
+        return logo, notes
+
+    rgba = image.convert("RGBA")
+    rgba.thumbnail((width, height), Image.LANCZOS)
+    canvas = Image.new("RGB", (width, height), background)
+    canvas.paste(rgba, ((width - rgba.width) // 2, (height - rgba.height) // 2), rgba)
+    out = work / "logo_alpha_composto.png"
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(out, "PNG")
+    except OSError as exc:
+        notes.append(f"Nao foi possivel preparar o logo: {exc}")
+        return logo, notes
+    return out, notes
 
 
 def make_background(image: Path | None, audio: Path, output: Path, settings: dict) -> None:
@@ -528,45 +820,47 @@ def _join_parts(ffmpeg: Path | str, parts: list[Path], work: Path, output: Path,
                 extras: dict, common: list[str]) -> None:
     """Une intro / karaoke / logo por xfade ou concatenacao simples."""
     transition = str(extras.get("transition") or "")
-    if transition and len(parts) >= 2:
-        # Transicoes suaves entre intro / karaoke / logo (xfade + acrossfade).
-        durations = [probe_duration(p) for p in parts]
-        overlap = max(0.1, min(float(extras.get("transition_duration", 0.4)),
-                               min(durations) / 3.0))
-        command: list[str] = [ffmpeg, "-y", "-loglevel", "error"]
-        for part in parts:
-            command += ["-i", str(part)]
-        video_chain = (
-            f"[0:v][1:v]xfade=transition={transition}:duration={overlap:.2f}:"
-            f"offset={durations[0] - overlap:.2f}[v1]"
-        )
-        audio_chain = f"[0:a][1:a]acrossfade=d={overlap:.2f}[a1]"
-        for index in range(2, len(parts)):
-            offset = sum(durations[:index]) - overlap * index
-            video_chain += (
-                f";[v{index - 1}][{index}:v]xfade=transition={transition}:"
-                f"duration={overlap:.2f}:offset={offset:.2f}[v{index}]"
+    with atomic_mp4_path(output) as tmp_output:
+        if transition and len(parts) >= 2:
+            # Transicoes suaves entre intro / karaoke / logo (xfade + acrossfade).
+            durations = [probe_duration(p) for p in parts]
+            overlap = max(0.1, min(float(extras.get("transition_duration", 0.4)),
+                                   min(durations) / 3.0))
+            command: list[str] = [ffmpeg, "-y", "-loglevel", "error"]
+            for part in parts:
+                command += ["-i", str(part)]
+            video_chain = (
+                f"[0:v][1:v]xfade=transition={transition}:duration={overlap:.2f}:"
+                f"offset={durations[0] - overlap:.2f}[v1]"
             )
-            audio_chain += f";[a{index - 1}][{index}:a]acrossfade=d={overlap:.2f}[a{index}]"
-        last_v = f"[v{len(parts) - 1}]"
-        last_a = f"[a{len(parts) - 1}]"
-        command += ["-filter_complex", video_chain + ";" + audio_chain,
-                    "-map", last_v, "-map", last_a, *common,
-                    "-movflags", "+faststart", str(output)]
-        _run(command)
-    else:
-        listing = work / "concat.txt"
-        listing.write_text("".join("file '" + str(p).replace("\\", "/") + "'\n" for p in parts),
-                           encoding="utf-8")
-        _run([ffmpeg, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-              "-i", listing, "-c", "copy", "-movflags", "+faststart", output])
+            audio_chain = f"[0:a][1:a]acrossfade=d={overlap:.2f}[a1]"
+            for index in range(2, len(parts)):
+                offset = sum(durations[:index]) - overlap * index
+                video_chain += (
+                    f";[v{index - 1}][{index}:v]xfade=transition={transition}:"
+                    f"duration={overlap:.2f}:offset={offset:.2f}[v{index}]"
+                )
+                audio_chain += f";[a{index - 1}][{index}:a]acrossfade=d={overlap:.2f}[a{index}]"
+            last_v = f"[v{len(parts) - 1}]"
+            last_a = f"[a{len(parts) - 1}]"
+            command += ["-filter_complex", video_chain + ";" + audio_chain,
+                        "-map", last_v, "-map", last_a, *common,
+                        "-movflags", "+faststart", str(tmp_output)]
+            _run(command)
+        else:
+            listing = work / "concat.txt"
+            listing.write_text("".join("file '" + str(p).replace("\\", "/") + "'\n" for p in parts),
+                               encoding="utf-8")
+            _run([ffmpeg, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                  "-i", listing, "-c", "copy", "-movflags", "+faststart", tmp_output])
 
 
 def _build_final(source: Path, title: Path, srt: Path, output: Path, work: Path,
                  settings: dict, extras: dict, *,
                  warnings: list[str] | None = None,
                  say: Callable[[str], None] | None = None,
-                 _seen: set[str] | None = None) -> list[str]:
+                 _seen: set[str] | None = None,
+                 audio_rate: int = 44100) -> list[str]:
     """Monta o video final; devolve avisos (e os repassa a warnings/say).
 
     ``_seen`` e opcional e deduplica avisos entre as duas chamadas (video
@@ -595,14 +889,15 @@ def _build_final(source: Path, title: Path, srt: Path, output: Path, work: Path,
     transition = str(extras.get("transition") or "")
     has_logo = bool(logo) and Path(logo).is_file()
     has_intro = intro_len > 0 and title.is_file()
-    common = _encode_common(fps=fps)
+    common = _encode_common(fps=fps, audio_rate=audio_rate)
 
     if not has_logo and not has_intro:
         if transition:
             note = "Transicao ignorada: necessario logo ou imagem de titulo."
             _emit(note)
-        _run([ffmpeg, "-y", "-loglevel", "error", "-i", source,
-              "-c", "copy", "-movflags", "+faststart", output])
+        with atomic_mp4_path(output) as tmp_output:
+            _run([ffmpeg, "-y", "-loglevel", "error", "-i", source,
+                  "-c", "copy", "-movflags", "+faststart", tmp_output])
         return notes
 
     outro_start = min(max(last_end + 1.0, intro_len + 0.1), max(duration - 0.1, intro_len + 0.1))
@@ -655,6 +950,8 @@ def run_project(
     make_playback_from_media: bool = False,
     fps: int | None = None,
     srt_override: Path | None = None,
+    scene: dict | None = None,
+    reuse_cache: bool = True,
 ) -> dict:
     warnings: list[str] = []
     report = {"profile": profile_name, "warnings": warnings, "outputs": [], "stats": {}}
@@ -682,6 +979,18 @@ def run_project(
     checked = validate_profile_values(settings, warnings=warnings, say=say)
     if "font_name" in checked["karaoke"]:
         settings["karaoke"]["font_name"] = checked["karaoke"]["font_name"]
+    expected_fps = _output_fps(settings)
+
+    def _check_fps(path: Path) -> None:
+        """Confere o FPS real do arquivo final contra o perfil."""
+        actual = probe_fps(path)
+        if actual is None:
+            warnings.append(f"Nao foi possivel verificar o FPS de {path.name}.")
+        elif abs(actual - expected_fps) > 0.05:
+            warnings.append(
+                f"FPS de {path.name} e {actual:.2f}, esperado {expected_fps}."
+            )
+
     overrides = alignment_overrides(settings)
     extras = dict(profile.get("extras") or {})
     if transition is not None:
@@ -695,6 +1004,37 @@ def run_project(
         settings["background"]["type"] = "image"
     elif not settings["background"].get("image_filename"):
         settings["background"]["type"] = "color"
+
+    try:
+        audio_rate = int(extras.get("audio_rate") or 0)
+    except (TypeError, ValueError):
+        audio_rate = 0
+    if audio_rate <= 0:
+        probed_rate = probe_audio_rate(media)
+        audio_rate = 48000 if probed_rate and probed_rate >= 48000 else 44100
+    settings.setdefault("output", {})["audio_rate"] = audio_rate
+
+    logo_name = extras.get("outro_image_file")
+    if logo_name:
+        project_root = work.parent.parent
+        resolved_logo = _resolve_asset(
+            str(logo_name), project_root, project_root.parent, media.parent
+        )
+        if resolved_logo is None:
+            note = f"Logo nao encontrado: {logo_name}."
+            warnings.append(note)
+            say("AVISO " + note)
+            extras["outro_image_file"] = ""
+        else:
+            prepared_logo, logo_notes = prepare_logo_asset(
+                resolved_logo, work,
+                int(settings["output"]["width"]), int(settings["output"]["height"]),
+                "#FFF3E8",
+            )
+            extras["outro_image_file"] = str(prepared_logo)
+            for note in logo_notes:
+                warnings.append(note)
+                say("AVISO " + note)
 
     work.mkdir(parents=True, exist_ok=True)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -765,7 +1105,8 @@ def run_project(
         stems = separate_audio(media, work / "stems", progress=say)
         playback = stems["instrumental"]
 
-    qc = qc_report(cues, debug)
+    # SRT editado invalida o debug antigo: QC por cues evita avisos falsos.
+    qc = qc_report(cues, None if override_path is not None else debug)
     report["stats"] = qc["stats"]
     for warning in qc["warnings"]:
         warnings.append(warning)
@@ -780,24 +1121,77 @@ def run_project(
                    encoding="utf-8")
 
     bg = work / "background.mp4"
-    bg_image = background_image or (
-        work.parent / "fundo" / settings["background"]["image_filename"]
-        if settings["background"].get("image_filename") else None
-    )
-    say("Criando fundo…")
+    bg_name = settings["background"].get("image_filename")
+    if background_image:
+        bg_image = background_image
+    elif bg_name:
+        project_root = work.parent.parent
+        bg_image = _resolve_asset(
+            str(bg_name), project_root, project_root.parent,
+            media.parent, media.parent / "fundo",
+        )
+    else:
+        bg_image = None
+    if bg_image is None and settings["background"].get("type") == "image":
+        note = f"Fundo nao encontrado: {bg_name}; usando cor."
+        warnings.append(note)
+        say("AVISO " + note)
+        settings["background"]["type"] = "color"
     ffmpeg = TOOLS / "ffmpeg.exe" if (TOOLS / "ffmpeg.exe").is_file() else find_ffmpeg()
-    make_background(bg_image, media, bg, settings)
+    if scene:
+        from .scene import validate_scene
+        for warning in validate_scene(scene):
+            note = "CENA: " + warning
+            warnings.append(note)
+            say("AVISO " + note)
+    cache_dir = work / "cache" / "render"
+    use_cache = bool(reuse_cache)
+    try:
+        cache_max_entries = int(extras.get("cache_max_entries", 30) or 30)
+        cache_max_bytes = int(float(extras.get("cache_max_gb", 20.0) or 20.0) * 1024 ** 3)
+    except (TypeError, ValueError):
+        cache_max_entries, cache_max_bytes = 30, 20 * 1024 ** 3
+    if use_cache:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = render_cache_key(
+            profile=profile_name, settings=settings, media=media,
+            background_image=bg_image, ass=ass, scene=scene,
+        )
+        burnt = cache_dir / f"{cache_key}.mp4"
+    else:
+        burnt = work / "cantado_karaoke.mp4"
+    cache_hits = 0
+    cache_hit = use_cache and burnt.is_file() and burnt.stat().st_size > 0
+    if cache_hit:
+        cache_hits += 1
+        say("Render reaproveitado do cache.")
+    else:
+        say("Criando fundo.")
+        make_background(bg_image, media, bg, settings)
+        bg_for_burn = bg
+        if scene:
+            from .scene import compile_scene
+            bg_for_burn = work / "background_scene.mp4"
+            say("Aplicando cena antes da letra.")
+            compile_scene(scene=scene, video=bg, output=bg_for_burn, work=work,
+                          fps=expected_fps)
+        if cancel and cancel():
+            return report
+        say("Queimando legendas.")
+        with burn_guard(work, progress=say):
+            burn_subtitles(bg_for_burn, ass, burnt, ffmpeg=ffmpeg,
+                           preset=settings["burn"]["preset"], crf=int(settings["burn"]["crf"]))
+        if use_cache:
+            prune_render_cache(cache_dir, max_entries=cache_max_entries,
+                               max_bytes=cache_max_bytes)
     if cancel and cancel():
         return report
-    say("Queimando legendas…")
-    burnt = work / "cantado_karaoke.mp4"
-    with burn_guard(work, progress=say):
-        burn_subtitles(bg, ass, burnt, ffmpeg=ffmpeg,
-                       preset=settings["burn"]["preset"], crf=int(settings["burn"]["crf"]))
     say("Aplicando intro e logo…")
     _build_final(burnt, title_image or Path(""), srt, output, work, settings, extras,
-                 warnings=warnings, say=say, _seen=_seen_notes)
+                 warnings=warnings, say=say, _seen=_seen_notes,
+                 audio_rate=audio_rate)
     report["outputs"].append(str(output))
+    _check_fps(output)
 
     if playback is not None:
         say("Sincronizando playback…")
@@ -811,17 +1205,45 @@ def run_project(
         pb_ass.write_text(render_karaoke_ass(pb_cues, title=playback.stem, style=pb_style,
                                              play_res_x=play_res_x, play_res_y=play_res_y),
                           encoding="utf-8")
-        pb_bg = work / "background_playback.mp4"
-        make_background(bg_image, playback, pb_bg, settings)
-        pb_burnt = work / "playback_karaoke.mp4"
-        with burn_guard(work, progress=say):
-            burn_subtitles(pb_bg, pb_ass, pb_burnt, ffmpeg=ffmpeg,
-                           preset=settings["burn"]["preset"], crf=int(settings["burn"]["crf"]))
+        if use_cache:
+            pb_key = render_cache_key(
+                profile=profile_name, settings=settings, media=playback,
+                background_image=bg_image, ass=pb_ass, scene=scene,
+                playback=playback,
+            )
+            pb_burnt = cache_dir / f"{pb_key}.mp4"
+        else:
+            pb_burnt = work / "playback_karaoke.mp4"
+        pb_cache_hit = use_cache and pb_burnt.is_file() and pb_burnt.stat().st_size > 0
+        if pb_cache_hit:
+            cache_hits += 1
+            say("Render do playback reaproveitado do cache.")
+        else:
+            pb_bg = work / "background_playback.mp4"
+            make_background(bg_image, playback, pb_bg, settings)
+            pb_for_burn = pb_bg
+            if scene:
+                from .scene import compile_scene
+                pb_for_burn = work / "background_playback_scene.mp4"
+                compile_scene(scene=scene, video=pb_bg, output=pb_for_burn,
+                              work=work, fps=expected_fps)
+            with burn_guard(work, progress=say):
+                burn_subtitles(pb_for_burn, pb_ass, pb_burnt, ffmpeg=ffmpeg,
+                               preset=settings["burn"]["preset"],
+                               crf=int(settings["burn"]["crf"]))
+            if use_cache:
+                prune_render_cache(cache_dir, max_entries=cache_max_entries,
+                                   max_bytes=cache_max_bytes)
         pb_out = output.with_name(output.stem + " - playback.mp4")
         _build_final(pb_burnt, title_image or Path(""), pb_srt, pb_out, work, settings, extras,
-                     warnings=warnings, say=say, _seen=_seen_notes)
+                     warnings=warnings, say=say, _seen=_seen_notes,
+                 audio_rate=audio_rate)
         report["outputs"].append(str(pb_out))
+        _check_fps(pb_out)
 
+    qc["stats"]["cache_hits"] = cache_hits
+    qc["stats"]["cache_enabled"] = use_cache
+    qc["stats"]["audio_rate"] = audio_rate
     # Um mesmo aviso pode ser gerado por mais de uma etapa (validacao do
     # perfil, QC, playback); qc.json deve ser deterministico e sem duplicatas.
     warnings[:] = list(dict.fromkeys(warnings))

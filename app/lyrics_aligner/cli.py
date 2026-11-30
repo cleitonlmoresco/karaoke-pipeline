@@ -15,7 +15,7 @@ from .karaoke import (
 )
 from .karaoke_jobs import load_profiles, run_project
 from .profiles_api import profile_settings as profile_settings_by_name
-from .scene import compile_scene, load_scene, validate_scene
+from .scene import load_scene
 from .audiofx import analyze, apply_audio_fx
 from .media import waveform_peaks
 from .pipeline import align_to_srt, demo_to_srt
@@ -513,6 +513,12 @@ def build_parser() -> argparse.ArgumentParser:
         "name", nargs="?", help="show the full JSON of one profile"
     )
 
+    kpis_command = subparsers.add_parser(
+        "kpis", help="show batch and publish KPIs collected by the desktop app"
+    )
+    kpis_command.add_argument("--json", action="store_true",
+                              help="print the raw JSON")
+
     audio_command = subparsers.add_parser(
         "audio", help="audio tools: instrumental, voice volume, denoise, enhance"
     )
@@ -557,6 +563,8 @@ def build_parser() -> argparse.ArgumentParser:
     make_command.add_argument("--transition-duration", type=float, default=0.4)
     make_command.add_argument("--make-playback", action="store_true",
                               help="derive instrumental playback with Demucs")
+    make_command.add_argument("--no-cache", action="store_true",
+                              help="ignore the render cache and rebuild everything")
     _add_fps_option(make_command)
 
     for name in ("align", "demo"):
@@ -862,8 +870,24 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"output": str(result), "analysis": analyze(result)},
                              ensure_ascii=False, indent=2))
             return 0
+        if args.command == "kpis":
+            from .kpi import summarize_batches, summarize_publish
+
+            payload = {
+                "batches": summarize_batches(),
+                "publish": summarize_publish(),
+            }
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                for group, values in payload.items():
+                    print(group)
+                    for key, value in values.items():
+                        print(f"  {key}: {value}")
+            return 0
         if args.command == "make":
             work = args.work or (args.output.parent / "trabalho" / "cli")
+            scene = load_scene(args.scene) if args.scene else None
             report = run_project(
                 media=args.media, lyrics_path=args.lyrics, output=args.output,
                 work=work, profile_name=args.profile, playback=args.playback,
@@ -876,19 +900,9 @@ def main(argv: list[str] | None = None) -> int:
                 make_playback_from_media=args.make_playback,
                 fps=args.fps,
                 srt_override=args.srt,
+                scene=scene,
+                reuse_cache=not args.no_cache,
             )
-            if args.scene:
-                scene = load_scene(args.scene)
-                warnings = validate_scene(scene)
-                for warning in warnings:
-                    print("AVISO CENA: " + warning)
-                    report.setdefault("warnings", []).append(warning)
-                for item in list(report.get("outputs", [])):
-                    source = Path(item)
-                    compiled = source.with_name(source.stem + " - cena.mp4")
-                    compile_scene(scene=scene, video=source, output=compiled, work=work,
-                                  fps=_settings_fps(args))
-                    report["outputs"].append(str(compiled))
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         if args.command == "profiles":

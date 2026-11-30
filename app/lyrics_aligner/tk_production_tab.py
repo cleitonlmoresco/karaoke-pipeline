@@ -22,10 +22,11 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
-from tkinter import (BOTH, END, LEFT, RIGHT, X, Y, Canvas, Listbox, StringVar,
-                     Text, filedialog, messagebox)
+from tkinter import (BOTH, END, LEFT, RIGHT, X, Y, BooleanVar, Canvas, Listbox,
+                     StringVar, Text, filedialog, messagebox)
 from tkinter import ttk
 from weakref import WeakSet
 
@@ -34,6 +35,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 from . import profiles_api
 from .i18n import mark, on_language_changed, t
 from .media import waveform_peaks
+from .platform_paths import application_data_root
 from .process_runner import JobCancelled, console_python, run_job
 from .project import read_project_meta, update_project_meta
 from .services.align import generate_alignment
@@ -127,6 +129,9 @@ class ProductionTab:
         self.last_output: Path | None = None
         self.lead_ms = 600
         self.last_warnings: list[str] = []
+        # Saidas aprovadas do ultimo lote (para o botao Publicar).
+        self._last_batch_outputs: list[str] = []
+        self._last_batch_profile: str = ""
         self._language_widgets: list[tuple[object, str]] = []
         self.build(parent)
         _PRODUCTION_TABS.add(self)
@@ -405,6 +410,27 @@ class ProductionTab:
         ttk.Entry(name_row, textvariable=self.name_var, width=44).pack(side=LEFT, padx=4)
         self._label(name_row, "folder_hint", style="Hint.TLabel").pack(side=LEFT)
 
+        self.apply_scene_var = BooleanVar(value=False)
+        self.apply_scene_check = ttk.Checkbutton(
+            batch, text=t("batch_apply_scene"), variable=self.apply_scene_var
+        )
+        mark(self.apply_scene_check, "batch_apply_scene")
+        self.apply_scene_check.pack(anchor="w", pady=(4, 0))
+
+        self.make_playback_var = BooleanVar(value=False)
+        self.make_playback_check = ttk.Checkbutton(
+            batch, text=t("batch_make_playback"), variable=self.make_playback_var
+        )
+        mark(self.make_playback_check, "batch_make_playback")
+        self.make_playback_check.pack(anchor="w", pady=(2, 0))
+
+        self.use_playback_var = BooleanVar(value=True)
+        self.use_playback_check = ttk.Checkbutton(
+            batch, text=t("batch_use_playback"), variable=self.use_playback_var
+        )
+        mark(self.use_playback_check, "batch_use_playback")
+        self.use_playback_check.pack(anchor="w", pady=(2, 0))
+
         mid = ttk.Frame(batch)
         mid.pack(fill=X, pady=(8, 0))
         self.preview = ttk.Label(mid, relief="sunken", background="#20242b", width=320)
@@ -421,6 +447,25 @@ class ProductionTab:
         self._button(buttons, "clear_button", self._clear_batch).pack(fill=X)
         self._button(buttons, "generate_videos", self._generate_batch,
                      style="Primary.TButton").pack(fill=X, pady=(12, 0))
+        self.publish_button = self._button(buttons, "publish_button",
+                                           self._publish_batch)
+        self.publish_button.pack(fill=X, pady=(6, 0))
+        self.publish_button.state(["disabled"])
+
+        self.publish_backup_var = BooleanVar(value=False)
+        self.publish_dry_run_var = BooleanVar(value=False)
+        publish_row = ttk.Frame(batch)
+        publish_row.pack(fill=X, pady=(6, 0))
+        self.publish_backup_check = ttk.Checkbutton(
+            publish_row, text=t("publish_backup"), variable=self.publish_backup_var)
+        mark(self.publish_backup_check, "publish_backup")
+        self.publish_backup_check.pack(side=LEFT)
+        self.publish_dry_run_check = ttk.Checkbutton(
+            publish_row, text=t("publish_dry_run"), variable=self.publish_dry_run_var)
+        mark(self.publish_dry_run_check, "publish_dry_run")
+        self.publish_dry_run_check.pack(side=LEFT, padx=(12, 0))
+        self.kpi_button = self._button(publish_row, "kpi_button", self._show_kpis)
+        self.kpi_button.pack(side=RIGHT)
 
         self._label(batch, "qc_preflight").pack(anchor="w", pady=(8, 0))
         self.qc_text = Text(batch, height=5, wrap="word", font=self._font("Consolas", 9))
@@ -600,13 +645,36 @@ class ProductionTab:
             self._update_preview()
 
     # ---- lote -----------------------------------------------------------
+    def _batch_keys(self) -> set[str]:
+        """Caminhos reais ja no lote (evita duplicar ``/`` com ``\\``)."""
+        keys: set[str] = set()
+        for item in self.batch_list.get(0, END):
+            try:
+                keys.add(str(Path(str(item)).resolve()))
+            except OSError:
+                keys.add(str(item))
+        return keys
+
     def _add_batch(self) -> None:
         files = filedialog.askopenfilenames(filetypes=[
             (t("media_filetype"),
              "*.mp4 *.mov *.mkv *.avi *.mpeg *.mpg *.mp3 *.wav *.m4a *.aac *.flac *.ogg")])
+        existing = self._batch_keys()
+        skipped = 0
         for item in files:
-            if item not in self.batch_list.get(0, END):
+            path = Path(item)
+            if "PLAYBACK" in path.name.upper():
+                skipped += 1
+                continue
+            try:
+                key = str(path.resolve())
+            except OSError:
+                key = str(path)
+            if key not in existing:
                 self.batch_list.insert(END, item)
+                existing.add(key)
+        if skipped:
+            self.set_status(t("batch_playback_skipped", name=f"{skipped} arquivo(s)"))
         self._update_preview()
         self._schedule_workspace_save()
 
@@ -617,11 +685,22 @@ class ProductionTab:
         root = Path(folder)
         extensions = {".mp4", ".mov", ".mkv", ".avi", ".mpeg", ".mpg",
                       ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+        existing = self._batch_keys()
+        skipped = 0
         for path in sorted(root.rglob("*")):
             if path.is_file() and path.suffix.lower() in extensions:
-                item = str(path)
-                if item not in self.batch_list.get(0, END):
-                    self.batch_list.insert(END, item)
+                if "PLAYBACK" in path.name.upper():
+                    skipped += 1
+                    continue
+                try:
+                    key = str(path.resolve())
+                except OSError:
+                    key = str(path)
+                if key not in existing:
+                    self.batch_list.insert(END, str(path))
+                    existing.add(key)
+        if skipped:
+            self.set_status(t("batch_playback_skipped", name=f"{skipped} arquivo(s)"))
         self._update_preview()
         self._schedule_workspace_save()
 
@@ -638,27 +717,68 @@ class ProductionTab:
         invalid = '<>:"/\\|?*'
         return "".join(ch for ch in name if ch not in invalid).strip() or folder.name
 
+    def _write_batch_metrics(self, metrics: dict,
+                             filename: str = "batch_metrics.json") -> None:
+        """Mantem um historico curto de metricas de lote/publicacao."""
+        path = application_data_root() / filename
+        history: list = []
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    history = loaded
+            except (OSError, ValueError):
+                history = []
+        history.append(metrics)
+        history = history[-50:]
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(
+                json.dumps(history, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _write_history(self, folder: Path, outputs: list[str],
-                       warnings: list[str], profile: str | None = None) -> None:
+                       warnings: list[str], profile: str | None = None,
+                       metrics: dict | None = None) -> None:
         path = folder / "history.csv"
         is_new = not path.exists()
         # No lote, ``profile`` vem do snapshot capturado na GUI; o default
         # preserva o comportamento das chamadas fora do lote.
         profile = self.active_profile if profile is None else profile
+        extra = ""
+        if metrics:
+            extra = (
+                f";{metrics.get('duration_s', '')}"
+                f";{metrics.get('outputs', '')}"
+                f";{metrics.get('bytes', '')}"
+                f";{metrics.get('cache_hits', '')}"
+            )
         try:
             with path.open("a", encoding="utf-8-sig", newline="") as handle:
                 handle.write(
                     ("" if is_new else "\n")
                     + f"{datetime.now():%Y-%m-%d %H:%M:%S};{profile};"
                     + ";".join(Path(o).name for o in outputs)
-                    + ";" + " | ".join(warnings)[:300]
+                    + ";" + " | ".join(warnings).replace(";", ",")[:300]
+                    + extra
                 )
         except OSError:
             pass
 
     def _record_history(self, folders, outputs: list[str],
                         warnings: list[str],
-                        profile: str | None = None) -> None:
+                        profile: str | None = None,
+                        metrics: dict | None = None) -> None:
         """Grava history.csv uma vez por pasta, sem duplicar a mesma linha."""
         seen: set[str] = set()
         for folder in folders:
@@ -672,7 +792,8 @@ class ProductionTab:
             if key in seen:
                 continue
             seen.add(key)
-            self._write_history(folder, outputs, warnings, profile=profile)
+            self._write_history(folder, outputs, warnings, profile=profile,
+                                metrics=metrics)
 
     def _update_project_outputs(self, project_dir: str | Path | None,
                                 outputs: dict[str, str] | None = None,
@@ -707,9 +828,126 @@ class ProductionTab:
         self.qc_text.see(END)
         self.qc_text.configure(state="disabled")
 
+    def _publish_batch(self) -> None:
+        if self.worker and self.worker.is_alive():
+            return
+        outputs = [p for p in self._last_batch_outputs if Path(p).is_file()]
+        if not outputs:
+            messagebox.showinfo(APP_NAME, t("publish_no_outputs"))
+            return
+        profile_name = self._last_batch_profile or self.active_profile
+        try:
+            profile = profiles_api.get_profile(profile_name)
+        except Exception:
+            profile = {}
+        destination = str(
+            (profile.get("extras") or {}).get("publish_dir") or ""
+        ).strip()
+        if not destination:
+            messagebox.showerror(APP_NAME, t("publish_no_dir"))
+            return
+        if not messagebox.askyesno(
+            APP_NAME,
+            t("publish_confirm", count=len(outputs), destination=destination),
+        ):
+            return
+        self.publish_button.state(["disabled"])
+        self.set_status(t("publish_status", count=len(outputs)))
+        origin = self.app.project_root_for(Path(outputs[0]))
+        publish_backup = bool(self.publish_backup_var.get())
+        publish_dry_run = bool(self.publish_dry_run_var.get())
+        publish_started = time.monotonic()
+
+        def _work() -> None:
+            try:
+                from .publish import publish_outputs
+                result = publish_outputs(
+                    outputs,
+                    destination,
+                    profile=profile_name,
+                    origin=origin,
+                    overwrite=True,
+                    backup=publish_backup,
+                    dry_run=publish_dry_run,
+                    progress=lambda message: self.app.emit("batch_status", message),
+                )
+                elapsed = round(time.monotonic() - publish_started, 1)
+                result["duration_s"] = elapsed
+                files = (result.get("manifest") or {}).get("files", [])
+                self._write_batch_metrics({
+                    "schema": "vilm-publish-metrics/1",
+                    "started_at": datetime.now().isoformat(timespec="seconds"),
+                    "profile": profile_name,
+                    "destination": str(destination),
+                    "files": int(result.get("published", 0) or 0),
+                    "bytes": sum(int(f.get("bytes", 0) or 0) for f in files),
+                    "duration_s": elapsed,
+                    "manifest": str(result.get("manifest_path") or ""),
+                    "status": "ok",
+                }, "publish_metrics.json")
+                self.app.emit("publish_done", result)
+            except Exception as exc:
+                self._write_batch_metrics({
+                    "schema": "vilm-publish-metrics/1",
+                    "started_at": datetime.now().isoformat(timespec="seconds"),
+                    "profile": profile_name,
+                    "destination": str(destination),
+                    "files": 0,
+                    "bytes": 0,
+                    "duration_s": round(time.monotonic() - publish_started, 1),
+                    "manifest": "",
+                    "status": "failed",
+                    "error": str(exc)[:300],
+                }, "publish_metrics.json")
+                self.app.emit("publish_failed", str(exc))
+
+        threading.Thread(target=_work, name="vilm-publish", daemon=True).start()
+
+    def _expected_outputs(self, items: list[str]) -> tuple[int, int]:
+        """Preflight do lote: hinos validos e saidas previstas.
+
+        Espelha as regras do worker (PLAYBACK e deduplicacao) para que a
+        contagem anunciada antes do lote bata com os arquivos gerados.
+        """
+        use_playback = bool(self.use_playback_var.get())
+        make_playback = bool(self.make_playback_var.get())
+        selected = self.playback_path if (use_playback and len(items) == 1) else None
+        if selected is not None and not selected.is_file():
+            selected = None
+        seen: set[str] = set()
+        songs = 0
+        outputs = 0
+        for raw in items:
+            media = Path(raw)
+            if "PLAYBACK" in media.name.upper():
+                continue
+            try:
+                key = str(media.resolve())
+            except OSError:
+                key = str(media)
+            if key in seen:
+                continue
+            seen.add(key)
+            folder = media.parent
+            if not (folder / "letra.txt").is_file():
+                continue
+            songs += 1
+            try:
+                has_playback = selected is not None or any(
+                    p.is_file() and "PLAYBACK" in p.name.upper()
+                    for p in folder.iterdir()
+                )
+            except OSError:
+                has_playback = False
+            outputs += 2 if (use_playback and has_playback) or make_playback else 1
+        return songs, outputs
+
     def _generate_batch(self) -> None:
         if self.worker and self.worker.is_alive():
             return
+        self._last_batch_outputs = []
+        self._last_batch_profile = ""
+        self.publish_button.state(["disabled"])
         items = list(self.batch_list.get(0, END))
         if not items and self.media_path is not None and self.media_path.is_file():
             # Conveniencia: a midia ja carregada entra no lote sozinha.
@@ -719,6 +957,9 @@ class ProductionTab:
         if not items:
             messagebox.showinfo(APP_NAME, t("need_media"))
             return
+        songs, expected = self._expected_outputs(items)
+        if songs:
+            self.set_status(t("batch_preflight", items=songs, outputs=expected))
         self.qc_text.configure(state="normal")
         self.qc_text.delete("1.0", END)
         self.qc_text.configure(state="disabled")
@@ -728,6 +969,9 @@ class ProductionTab:
             "name_template": self.name_var.get(),
             "profile": self.active_profile,
             "scene": self.app.scene_snapshot(),
+            "apply_scene": bool(self.apply_scene_var.get()),
+            "make_playback": bool(self.make_playback_var.get()),
+            "use_playback": bool(self.use_playback_var.get()),
             "playback": self.playback_path,
         }
         self.cancel_event.clear()
@@ -744,16 +988,31 @@ class ProductionTab:
         name_template = snapshot["name_template"]
         playback_value = snapshot.get("playback")
         selected_playback: Path | None = None
-        if playback_value:
+        # O seletor unico vale para um item; em lote, cada pasta usa o seu
+        # proprio PLAYBACK* para nao contaminar os outros hinos.
+        if playback_value and len(items) == 1:
             try:
                 candidate = Path(snapshot["playback"])
             except (TypeError, ValueError):
                 candidate = None
             if candidate is not None and candidate.is_file():
                 selected_playback = candidate
-        has_scene = bool(snapshot["scene"]["layers"]) \
+        has_scene = bool(snapshot.get("apply_scene")) and (
+            bool(snapshot["scene"]["layers"])
             if "layers" in snapshot["scene"] else False
+        )
+        make_playback = bool(snapshot.get("make_playback", False))
+        use_playback = bool(snapshot.get("use_playback", True))
         cancelled = False
+        batch_started = time.monotonic()
+        batch_metrics: dict = {
+            "schema": "vilm-batch-metrics/1",
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "profile": snapshot["profile"],
+            "items": [],
+            "totals": {},
+        }
+        seen_media: set[str] = set()
         try:
             for item in items:
                 if self.cancel_event.is_set():
@@ -761,6 +1020,25 @@ class ProductionTab:
                     break
                 media = Path(item)
                 folder = media.parent
+                # PLAYBACK e companheiro do CANTADO: nunca vira video proprio
+                # no lote, senao sobrescreveria a saida com o instrumental.
+                if "PLAYBACK" in media.name.upper():
+                    self.app.emit(
+                        "batch_status",
+                        t("batch_playback_skipped", name=media.name),
+                    )
+                    continue
+                try:
+                    media_key = str(media.resolve())
+                except OSError:
+                    media_key = str(media)
+                if media_key in seen_media:
+                    self.app.emit(
+                        "batch_status",
+                        t("batch_duplicate_skipped", name=media.name),
+                    )
+                    continue
+                seen_media.add(media_key)
                 try:
                     # Todo acesso a pasta do item (iterdir, imagens,
                     # mkdir, calculo do output) vive neste try: se a pasta
@@ -777,11 +1055,11 @@ class ProductionTab:
                     # Revalida o playback escolhido por item: o arquivo pode
                     # ter sido removido depois do snapshot.  Nesse caso cai
                     # para a deteccao automatica PLAYBACK da pasta.
-                    playback = selected_playback
+                    playback = selected_playback if use_playback else None
                     if playback is not None and not playback.is_file():
                         selected_playback = None
                         playback = None
-                    if playback is None:
+                    if playback is None and use_playback:
                         playback = next(
                             (p for p in entries
                              if p.is_file() and "PLAYBACK" in p.name.upper()),
@@ -795,6 +1073,11 @@ class ProductionTab:
                             playback_duplicate = False
                     if playback_duplicate:
                         playback = None
+                    if playback is not None:
+                        self.app.emit(
+                            "batch_status",
+                            t("batch_playback_found", name=playback.name),
+                        )
                     saida = folder / "saida"
                     saida.mkdir(parents=True, exist_ok=True)
                     output = saida / (
@@ -824,23 +1107,50 @@ class ProductionTab:
                         cmd += ["--srt", str(edited_srt)]
                     if playback:
                         cmd += ["--playback", str(playback)]
+                    elif make_playback:
+                        cmd += ["--make-playback"]
+                    else:
+                        self.app.emit(
+                            "batch_status",
+                            t("batch_no_playback", folder=folder.name),
+                        )
                     if has_scene:
                         from .scene import save_scene
                         scene_file = work / "scene.json"
                         save_scene(scene_file, snapshot["scene"])
                         cmd += ["--scene", str(scene_file)]
+                    item_started = time.monotonic()
+
+                    def _progress(line: str, name: str = folder.name) -> None:
+                        text = (line or "").strip()
+                        if not text:
+                            return
+                        low = text.lower()
+                        if ("playback" in low or "demucs" in low
+                                or text.startswith("AVISO")):
+                            self.app.emit("batch_status", f"{name}: {text}")
+
                     result = run_job(
                         cmd, env=env,
                         cancel_requested=self.cancel_event.is_set,
+                        on_output=_progress,
                     )
                     if self.cancel_event.is_set():
                         cancelled = True
                         break
                     if result.returncode != 0:
+                        detail_text = (result.output or "")[-300:]
+                        batch_metrics["items"].append({
+                            "folder": folder.name,
+                            "media": media.name,
+                            "status": "failed",
+                            "duration_s": round(time.monotonic() - item_started, 1),
+                            "error": detail_text,
+                        })
                         self.app.emit(
                             "batch_status",
                             t("batch_failed", folder=folder.name,
-                              detail=(result.output or "")[-300:]),
+                              detail=detail_text),
                         )
                         continue
                     self.app.emit(
@@ -855,10 +1165,32 @@ class ProductionTab:
                         self.app.emit("qc", f"{folder.name}: {warning}")
                     outputs = report["outputs"] \
                         if "outputs" in report else [str(output)]
+                    self._last_batch_outputs.extend(str(o) for o in outputs)
+                    self._last_batch_profile = snapshot["profile"]
+                    output_bytes = 0
+                    for item_output in outputs:
+                        try:
+                            output_bytes += Path(item_output).stat().st_size
+                        except OSError:
+                            pass
+                    stats = report.get("stats", {}) if isinstance(report, dict) else {}
+                    item_metrics = {
+                        "folder": folder.name,
+                        "media": media.name,
+                        "status": "ok",
+                        "duration_s": round(time.monotonic() - item_started, 1),
+                        "outputs": len(outputs),
+                        "bytes": output_bytes,
+                        "warnings": len(warnings),
+                        "cache_hits": int(stats.get("cache_hits", 0) or 0),
+                        "profile": snapshot["profile"],
+                    }
+                    batch_metrics["items"].append(item_metrics)
                     project_root = self.app.project_root_for(media)
                     self._record_history(
                         [folder, saida, project_root], outputs, warnings,
                         profile=snapshot["profile"],
+                        metrics=item_metrics,
                     )
                     self._update_project_outputs(
                         project_root,
@@ -892,6 +1224,23 @@ class ProductionTab:
         finally:
             # Sempre fecha o lote na GUI, inclusive quando um item falha ou a
             # pasta some: nenhuma excecao mata a thread em silencio.
+            try:
+                items = batch_metrics["items"]
+                batch_metrics["finished_at"] = datetime.now().isoformat(
+                    timespec="seconds"
+                )
+                batch_metrics["totals"] = {
+                    "duration_s": round(time.monotonic() - batch_started, 1),
+                    "items": len(items),
+                    "ok": sum(1 for item in items if item.get("status") == "ok"),
+                    "failed": sum(1 for item in items if item.get("status") == "failed"),
+                    "outputs": sum(int(item.get("outputs", 0) or 0) for item in items),
+                    "bytes": sum(int(item.get("bytes", 0) or 0) for item in items),
+                    "warnings": sum(int(item.get("warnings", 0) or 0) for item in items),
+                }
+                self._write_batch_metrics(batch_metrics)
+            except Exception:
+                pass
             self.app.emit("batch_done", "cancelado" if cancelled else None)
 
     # ---- midia, faixa e letra -------------------------------------------
@@ -975,15 +1324,34 @@ class ProductionTab:
 
     def export_state(self) -> dict:
         """Estado retomavel desta aba (somente caminhos/valores, nada de Tk)."""
+        batch: list[str] = []
+        seen: set[str] = set()
+        for item in self.batch_list.get(0, END):
+            path = Path(str(item))
+            if "PLAYBACK" in path.name.upper():
+                continue
+            try:
+                key = str(path.resolve())
+            except OSError:
+                key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            batch.append(str(item))
         return {
             "media": str(self.media_path) if self.media_path else None,
             "playback": str(self.playback_path) if self.playback_path else None,
             "range_mode": self.range_mode.get(),
             "range_start": float(self.range_start),
             "range_end": float(self.range_end),
-            "batch": [str(item) for item in self.batch_list.get(0, END)],
+            "batch": batch,
             "selected_batch": self.selected_batch_item(),
             "name_template": self.name_var.get(),
+            "apply_scene": bool(self.apply_scene_var.get()),
+            "make_playback": bool(self.make_playback_var.get()),
+            "use_playback": bool(self.use_playback_var.get()),
+            "publish_backup": bool(self.publish_backup_var.get()),
+            "publish_dry_run": bool(self.publish_dry_run_var.get()),
         }
 
     def restore_state(self, state: dict) -> None:
@@ -993,6 +1361,11 @@ class ProductionTab:
         name_template = str(state.get("name_template") or "")
         if name_template:
             self.name_var.set(name_template)
+        self.apply_scene_var.set(bool(state.get("apply_scene", False)))
+        self.make_playback_var.set(bool(state.get("make_playback", False)))
+        self.use_playback_var.set(bool(state.get("use_playback", True)))
+        self.publish_backup_var.set(bool(state.get("publish_backup", False)))
+        self.publish_dry_run_var.set(bool(state.get("publish_dry_run", False)))
         media = state.get("media")
         if media and Path(media).is_file():
             self._load_media(Path(media))
@@ -1010,9 +1383,21 @@ class ProductionTab:
         batch = state.get("batch")
         self.batch_list.delete(0, END)
         if isinstance(batch, list):
+            existing: set[str] = set()
             for item in batch:
-                if isinstance(item, str) and Path(item).is_file():
-                    self.batch_list.insert(END, item)
+                if not isinstance(item, str) or not Path(item).is_file():
+                    continue
+                path = Path(item)
+                if "PLAYBACK" in path.name.upper():
+                    continue
+                try:
+                    key = str(path.resolve())
+                except OSError:
+                    key = str(path)
+                if key in existing:
+                    continue
+                existing.add(key)
+                self.batch_list.insert(END, item)
             selected = state.get("selected_batch")
             if isinstance(selected, str):
                 for index, item in enumerate(self.batch_list.get(0, END)):
@@ -1491,8 +1876,67 @@ class ProductionTab:
             self.set_status(t("batch_done_cancelled"))
         else:
             self.set_status(t("batch_done_ok"))
+        if self._last_batch_outputs:
+            self.publish_button.state(["!disabled"])
+        else:
+            self.publish_button.state(["disabled"])
         self.cancel_button.pack_forget()
         self._append_qc(t("batch_end"))
+        try:
+            path = application_data_root() / "batch_metrics.json"
+            history = json.loads(path.read_text(encoding="utf-8"))
+            latest = history[-1] if isinstance(history, list) and history else {}
+            totals = (latest or {}).get("totals") or {}
+            if totals:
+                self._append_qc(t(
+                    "batch_metrics_summary",
+                    duration=totals.get("duration_s", 0),
+                    outputs=totals.get("outputs", 0),
+                    warnings=totals.get("warnings", 0),
+                ))
+        except (OSError, ValueError):
+            pass
+
+    def _on_publish_done(self, payload) -> None:
+        count = int(payload.get("published", 0)) if isinstance(payload, dict) else 0
+        manifest = payload.get("manifest_path") if isinstance(payload, dict) else None
+        name = Path(manifest).name if manifest else ""
+        dry = bool((payload.get("manifest") or {}).get("dry_run")) \
+            if isinstance(payload, dict) else False
+        message = t("publish_dry_done", count=count) if dry else \
+            t("publish_done", count=count, manifest=name)
+        self.set_status(message)
+        self._append_log(message)
+        self.publish_button.state(["!disabled"])
+
+    def _show_kpis(self) -> None:
+        from .kpi import summarize_batches, summarize_publish
+        try:
+            batches = summarize_batches()
+            publish = summarize_publish()
+        except Exception as exc:
+            self._append_qc(str(exc))
+            return
+        self._append_qc(t(
+            "kpi_summary",
+            batches=batches["batches"],
+            items=batches["items"],
+            avg=batches["avg_duration_s"],
+            outputs=batches["outputs"],
+            cache=batches["cache_hit_rate"],
+        ))
+        self._append_qc(t(
+            "kpi_publish",
+            runs=publish["runs"],
+            files=publish["files"],
+            avg=publish["avg_duration_s"],
+        ))
+
+    def _on_publish_failed(self, payload) -> None:
+        self.set_status(t("publish_failed"))
+        self._append_log(t("publish_failed") + " " + str(payload))
+        self.publish_button.state(["!disabled"])
+        messagebox.showerror(APP_NAME, str(payload))
 
 
 _PRODUCTION_TABS: WeakSet["ProductionTab"] = WeakSet()

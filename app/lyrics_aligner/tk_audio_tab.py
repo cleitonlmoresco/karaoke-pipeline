@@ -18,16 +18,47 @@ import sys
 import threading
 import weakref
 from pathlib import Path
-from tkinter import END, LEFT, X, BooleanVar, StringVar, Text, messagebox
+from tkinter import (
+    END, BOTH, LEFT, RIGHT, X, Y, BooleanVar, StringVar, Text,
+    filedialog, messagebox,
+)
 from tkinter import ttk
 from weakref import WeakSet
 
+from .audio_mix import ROLES, Stem, mix_stems
 from .i18n import mark, on_language_changed, t
+from .media import media_duration
 from .process_runner import JobCancelled, console_python, run_job
+from .project import read_project_meta, update_project_meta
+from .stem_split import estimate_split_seconds, separate_lead_backing
 
 APP_NAME = "Vilm Lyrics Aligner"
 # Raiz de ``app``: fica um nivel acima de lyrics_aligner, como em desktop.py.
 VILM_APP_PATH = Path(__file__).resolve().parents[2] / "app"
+
+_MIX_ROLE_KEYS = {
+    "voz1": "mix_role_voz1",
+    "voz2": "mix_role_voz2",
+    "coro": "mix_role_coro",
+    "instrumental": "mix_role_instrumental",
+    "outro": "mix_role_outro",
+}
+_MIX_AUDIO_EXTS = {
+    ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma",
+}
+
+
+def _infer_mix_role(path: Path) -> str:
+    name = path.stem.casefold()
+    if "voz2" in name or "voz 2" in name or "2ª voz" in name or "2a voz" in name:
+        return "voz2"
+    if "voz1" in name or "voz 1" in name or "1ª voz" in name or "1a voz" in name:
+        return "voz1"
+    if "coro" in name or "backing" in name or "back" in name or "harmonia" in name:
+        return "coro"
+    if "instrumental" in name or "playback" in name or "base" in name:
+        return "instrumental"
+    return "outro"
 
 
 def _ui_scale(widget):
@@ -76,6 +107,12 @@ class AudioTab:
         self.audio_worker: threading.Thread | None = None
         self.audio_cancel_event = threading.Event()
         self._audio_pending_playback: Path | None = None
+        self.mix_rows: list[dict] = []
+        self.mix_worker: threading.Thread | None = None
+        self.mix_cancel_event = threading.Event()
+        self.split_worker: threading.Thread | None = None
+        self.split_cancel_event = threading.Event()
+        self._mix_selected: int | None = None
         self._language_widgets: list[tuple[object, str]] = []
         self.build(parent)
         _AUDIO_TABS.add(self)
@@ -162,7 +199,567 @@ class AudioTab:
             font=_scaled_font(audio_frame, "Consolas", 9),
         )
         self.audio_log.pack(fill=X, pady=(6, 0))
+        self._build_mix(parent)
         self._register_scale()
+
+    # ---- mixagem multipista --------------------------------------------
+    def _build_mix(self, parent) -> None:
+        frame = ttk.LabelFrame(parent, text=t("mix_group"))
+        self._register_text(frame, "mix_group")
+        self.mix_frame = frame
+        frame.pack(fill=X, pady=(10, 0))
+
+        table = ttk.Frame(frame)
+        table.pack(fill=X)
+        columns = ("file", "role", "gain", "mute", "solo", "norm")
+        headings = {
+            "file": "mix_file", "role": "mix_role", "gain": "mix_gain",
+            "mute": "mix_mute", "solo": "mix_solo", "norm": "mix_normalize",
+        }
+        widths = {"file": 280, "role": 100, "gain": 70,
+                  "mute": 48, "solo": 48, "norm": 78}
+        self.mix_tree = ttk.Treeview(
+            table, columns=columns, show="headings", height=6,
+            selectmode="browse",
+        )
+        for column in columns:
+            self.mix_tree.heading(column, text=t(headings[column]))
+            self.mix_tree.column(column, width=widths[column], anchor="w")
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.mix_tree.yview)
+        self.mix_tree.configure(yscrollcommand=scroll.set)
+        self.mix_tree.pack(side=LEFT, fill=BOTH, expand=True)
+        scroll.pack(side=RIGHT, fill=Y)
+        self.mix_tree.bind("<<TreeviewSelect>>", self._mix_on_select)
+
+        edit = ttk.Frame(frame)
+        edit.pack(fill=X, pady=(6, 0))
+        self.mix_role_label = self._label(edit, "mix_role")
+        self.mix_role_label.pack(side=LEFT)
+        self.mix_role_var = StringVar(value=self._mix_role_display("outro"))
+        self.mix_role_box = ttk.Combobox(
+            edit, state="readonly", width=14, textvariable=self.mix_role_var,
+            values=[self._mix_role_display(role) for role in ROLES],
+        )
+        self.mix_role_box.pack(side=LEFT, padx=4)
+        self.mix_gain_label = self._label(edit, "mix_gain")
+        self.mix_gain_label.pack(side=LEFT, padx=(10, 0))
+        self.mix_gain_var = StringVar(value="0.0")
+        ttk.Entry(edit, textvariable=self.mix_gain_var, width=6).pack(
+            side=LEFT, padx=4)
+        self.mix_mute_var = BooleanVar(value=False)
+        self.mix_solo_var = BooleanVar(value=False)
+        self.mix_normalize_var = BooleanVar(value=False)
+        for key, var in (
+            ("mix_mute", self.mix_mute_var),
+            ("mix_solo", self.mix_solo_var),
+            ("mix_normalize", self.mix_normalize_var),
+        ):
+            self._register_text(
+                ttk.Checkbutton(edit, text=t(key), variable=var), key
+            ).pack(side=LEFT, padx=(8, 0))
+        self._button(edit, "mix_apply", self._mix_apply).pack(side=LEFT, padx=(10, 0))
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill=X, pady=(6, 0))
+        self._button(actions, "mix_add", self._mix_add).pack(side=LEFT)
+        self._button(actions, "mix_detect", self._mix_detect).pack(side=LEFT, padx=4)
+        self._button(actions, "mix_remove", self._mix_remove).pack(side=LEFT)
+        self._button(actions, "mix_save", self._mix_save).pack(side=LEFT, padx=(12, 0))
+        self.mix_export_button = self._button(
+            actions, "mix_export", self._mix_export
+        )
+        self.mix_export_button.pack(side=LEFT, padx=(12, 0))
+        self.mix_split_button = self._button(
+            actions, "mix_split", self._mix_split
+        )
+        self.mix_split_button.pack(side=LEFT, padx=(12, 0))
+        self.mix_cancel_button = self._button(
+            actions, "mix_cancel", self._mix_cancel
+        )
+
+        tone = ttk.Frame(frame)
+        tone.pack(fill=X, pady=(6, 0))
+        self.mix_pitch_label = self._label(tone, "mix_pitch")
+        self.mix_pitch_label.pack(side=LEFT)
+        self.mix_pitch_var = StringVar(value="0")
+        ttk.Spinbox(
+            tone, from_=-12, to=12, increment=1, width=5,
+            textvariable=self.mix_pitch_var,
+        ).pack(side=LEFT, padx=4)
+        self.mix_format_label = self._label(tone, "mix_format")
+        self.mix_format_label.pack(side=LEFT, padx=(14, 0))
+        self.mix_format_var = StringVar(value="wav")
+        ttk.Combobox(
+            tone, state="readonly", width=6, values=("wav", "mp3"),
+            textvariable=self.mix_format_var,
+        ).pack(side=LEFT, padx=4)
+        self._register_text(
+            ttk.Label(tone, text=t("mix_hint")), "mix_hint"
+        ).pack(side=LEFT, padx=(14, 0))
+
+        self.mix_progress = ttk.Progressbar(
+            frame, mode="determinate", maximum=100, length=260,
+        )
+        self.mix_progress_label = ttk.Label(frame, text="")
+        self._mix_refresh()
+
+    def _mix_role_display(self, role: str) -> str:
+        return t(_MIX_ROLE_KEYS.get(role, "mix_role_outro"))
+
+    def _mix_role_code(self, display: str) -> str:
+        for code, key in _MIX_ROLE_KEYS.items():
+            if t(key) == display:
+                return code
+        return "outro"
+
+    def _mix_refresh(self, select: int | None = None) -> None:
+        if not hasattr(self, "mix_tree"):
+            return
+        self.mix_tree.delete(*self.mix_tree.get_children())
+        for index, row in enumerate(self.mix_rows):
+            self.mix_tree.insert(
+                "", "end", iid=str(index),
+                values=(
+                    Path(row["file"]).name,
+                    self._mix_role_display(str(row.get("role") or "outro")),
+                    f"{float(row.get('gain_db') or 0):.1f}",
+                    "✓" if row.get("mute") else "",
+                    "✓" if row.get("solo") else "",
+                    "✓" if row.get("normalize") else "",
+                ),
+            )
+        if select is not None and 0 <= select < len(self.mix_rows):
+            iid = str(select)
+            self.mix_tree.selection_set(iid)
+            self.mix_tree.see(iid)
+
+    def _mix_on_select(self, _event=None) -> None:
+        selection = self.mix_tree.selection()
+        if not selection:
+            return
+        try:
+            index = int(selection[0])
+        except ValueError:
+            return
+        if not 0 <= index < len(self.mix_rows):
+            return
+        row = self.mix_rows[index]
+        self._mix_selected = index
+        self.mix_role_var.set(self._mix_role_display(str(row.get("role") or "outro")))
+        self.mix_gain_var.set(f"{float(row.get('gain_db') or 0):.1f}")
+        self.mix_mute_var.set(bool(row.get("mute")))
+        self.mix_solo_var.set(bool(row.get("solo")))
+        self.mix_normalize_var.set(bool(row.get("normalize")))
+
+    def _mix_apply(self) -> None:
+        if self._mix_selected is None or not 0 <= self._mix_selected < len(self.mix_rows):
+            self._audio_notify(t("mix_select"))
+            return
+        row = self.mix_rows[self._mix_selected]
+        row["role"] = self._mix_role_code(self.mix_role_var.get())
+        try:
+            gain = float(self.mix_gain_var.get().replace(",", "."))
+        except ValueError:
+            self._audio_notify(t("mix_invalid_gain"))
+            return
+        if not -60.0 <= gain <= 12.0:
+            self._audio_notify(t("mix_invalid_gain"))
+            return
+        row["gain_db"] = gain
+        row["mute"] = bool(self.mix_mute_var.get())
+        row["solo"] = bool(self.mix_solo_var.get())
+        row["normalize"] = bool(self.mix_normalize_var.get())
+        self._mix_refresh(self._mix_selected)
+
+    def _mix_add(self) -> None:
+        files = filedialog.askopenfilenames(
+            title=t("mix_add"),
+            filetypes=[(t("audio_media_label"), "*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus *.wma"),
+                       (t("all_files_filetype"), "*.*")],
+        )
+        existing = {str(Path(row["file"]).resolve()) for row in self.mix_rows}
+        for name in files:
+            path = Path(name)
+            try:
+                key = str(path.resolve())
+            except OSError:
+                key = str(path)
+            if key in existing:
+                continue
+            self.mix_rows.append({
+                "file": str(path),
+                "role": _infer_mix_role(path),
+                "gain_db": 0.0,
+                "mute": False,
+                "solo": False,
+                "normalize": False,
+            })
+            existing.add(key)
+        self._mix_refresh(len(self.mix_rows) - 1 if self.mix_rows else None)
+
+    def _mix_detect(self) -> None:
+        project = self._mix_project_dir()
+        if project is None:
+            self._audio_notify(t("mix_no_project"))
+            return
+        existing = {str(Path(row["file"]).resolve()) for row in self.mix_rows}
+        candidates: list[Path] = []
+        for folder in (project, project / "midia", project / "stems", project / "audio"):
+            if folder.is_dir():
+                candidates.extend(
+                    path for path in folder.iterdir()
+                    if path.is_file() and path.suffix.casefold() in _MIX_AUDIO_EXTS
+                )
+        added = 0
+        for path in sorted(candidates):
+            try:
+                key = str(path.resolve())
+            except OSError:
+                key = str(path)
+            if key in existing:
+                continue
+            self.mix_rows.append({
+                "file": str(path),
+                "role": _infer_mix_role(path),
+                "gain_db": 0.0,
+                "mute": False,
+                "solo": False,
+                "normalize": False,
+            })
+            existing.add(key)
+            added += 1
+        self._mix_refresh()
+        self._audio_notify(t("mix_detected", n=added))
+
+    def _mix_remove(self) -> None:
+        selection = self.mix_tree.selection()
+        if not selection:
+            self._audio_notify(t("mix_select"))
+            return
+        try:
+            index = int(selection[0])
+        except ValueError:
+            return
+        if 0 <= index < len(self.mix_rows):
+            del self.mix_rows[index]
+            self._mix_selected = None
+            self._mix_refresh()
+
+    def _mix_project_dir(self) -> Path | None:
+        context = getattr(self.app, "project_context", None)
+        active = getattr(context, "active_dir", None)
+        if active is not None:
+            return Path(active)
+        media = self._audio_path()
+        if media is not None:
+            root = getattr(self.app, "project_root_for", None)
+            if callable(root):
+                try:
+                    project = root(media)
+                except Exception:
+                    project = None
+                if project is not None:
+                    return Path(project)
+        return None
+
+    def _mix_save(self, *, silent: bool = False) -> None:
+        project = self._mix_project_dir()
+        if project is None:
+            if not silent:
+                self._audio_notify(t("mix_no_project"))
+            return
+        rows: list[dict] = []
+        for row in self.mix_rows:
+            path = Path(row["file"])
+            try:
+                stored = str(path.resolve().relative_to(project.resolve()))
+            except (OSError, ValueError):
+                stored = str(path)
+            rows.append({
+                "file": stored,
+                "role": str(row.get("role") or "outro"),
+                "gain_db": float(row.get("gain_db") or 0.0),
+                "mute": bool(row.get("mute")),
+                "solo": bool(row.get("solo")),
+                "normalize": bool(row.get("normalize")),
+            })
+        meta = project / "projeto.json"
+        try:
+            try:
+                pitch = int(float(self.mix_pitch_var.get().replace(",", ".")))
+            except ValueError:
+                pitch = 0
+            update_project_meta(
+                meta, stems=rows, stems_pitch=pitch,
+                stems_format=self.mix_format_var.get() or "wav",
+            )
+            if not silent:
+                self._audio_notify(t("mix_saved"))
+        except (OSError, ValueError) as exc:
+            self._audio_notify(t("mix_failed", exc=exc))
+
+    def load_project_stems(self, project_dir) -> None:
+        project = Path(project_dir)
+        meta_path = project / "projeto.json"
+        try:
+            meta = read_project_meta(meta_path) if meta_path.is_file() else {}
+        except (OSError, ValueError):
+            meta = {}
+        raw = meta.get("stems")
+        rows: list[dict] = []
+        if isinstance(raw, dict):
+            raw = [{"file": value, "role": role} for role, value in raw.items()]
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("file")
+                if not name:
+                    continue
+                path = Path(str(name))
+                if not path.is_absolute():
+                    path = project / path
+                rows.append({
+                    "file": str(path),
+                    "role": str(item.get("role") or _infer_mix_role(path)),
+                    "gain_db": float(item.get("gain_db") or 0.0),
+                    "mute": bool(item.get("mute")),
+                    "solo": bool(item.get("solo")),
+                    "normalize": bool(item.get("normalize")),
+                })
+        self.mix_rows = rows
+        self._mix_selected = None
+        try:
+            self.mix_pitch_var.set(str(int(meta.get("stems_pitch", 0) or 0)))
+        except (TypeError, ValueError):
+            self.mix_pitch_var.set("0")
+        self.mix_format_var.set(str(meta.get("stems_format") or "wav"))
+        self._mix_refresh()
+
+    def _mix_export(self) -> None:
+        if not self.mix_rows:
+            self._audio_notify(t("mix_no_tracks"))
+            return
+        project = self._mix_project_dir()
+        extension = ".mp3" if self.mix_format_var.get() == "mp3" else ".wav"
+        if project is not None:
+            initial_dir = project / "saida"
+            initial_name = f"{project.name} - mix{extension}"
+        else:
+            initial_dir = Path.home() / "Documents"
+            initial_name = f"mix{extension}"
+        initial_dir.mkdir(parents=True, exist_ok=True)
+        path = filedialog.asksaveasfilename(
+            title=t("mix_export"),
+            initialdir=str(initial_dir),
+            initialfile=initial_name,
+            defaultextension=extension,
+            filetypes=[("WAV", "*.wav"), ("MP3", "*.mp3")],
+        )
+        if not path:
+            return
+        try:
+            semitones = int(float(self.mix_pitch_var.get().replace(",", ".")))
+        except ValueError:
+            semitones = 0
+        rows = [dict(row) for row in self.mix_rows]
+        self._mix_save(silent=True)
+        self.mix_export_button.configure(state="disabled")
+        self.mix_cancel_button.pack(side=LEFT, padx=(6, 0))
+        self.mix_cancel_event.clear()
+        self._audio_notify(t("mix_processing"))
+        self.mix_worker = threading.Thread(
+            target=self._mix_worker,
+            args=(rows, Path(path), semitones),
+            daemon=True,
+        )
+        self.mix_worker.start()
+
+    def _mix_split(self) -> None:
+        """Separa voz principal/backing (2 passadas do Karaoke 2)."""
+        media = self._audio_path()
+        if media is None:
+            self._audio_notify(t("need_media"))
+            return
+        project = self._mix_project_dir()
+        output_dir = (project / "midia" / "stems") if project else (
+            media.parent / "stems"
+        )
+        duration = 0.0
+        try:
+            duration = media_duration(media)
+        except Exception:
+            duration = 0.0
+        gpu = str(getattr(self.app, "backend", "cpu")).casefold() in (
+            "cuda", "gpu", "mps",
+        )
+        estimate = estimate_split_seconds(duration, gpu=gpu)
+        minutes = max(1, int(round(estimate / 60.0)))
+        duration_text = (
+            f"{int(duration // 60):02d}:{duration % 60:04.1f}"
+            if duration > 0 else "-"
+        )
+        if not messagebox.askyesno(
+            t("mix_split"),
+            t(
+                "mix_split_confirm",
+                path=output_dir,
+                duration=duration_text,
+                minutes=minutes,
+            ),
+        ):
+            return
+        self.mix_split_button.configure(state="disabled")
+        self.mix_cancel_button.pack(side=LEFT, padx=(6, 0))
+        self.split_cancel_event.clear()
+        self.mix_progress.configure(value=0)
+        self.mix_progress_label.configure(text=t("mix_split_percent", percent=0))
+        self.mix_progress.pack(fill=X, pady=(6, 0))
+        self.mix_progress_label.pack(anchor="w")
+        self._audio_notify(t("mix_split_running", minutes=minutes))
+        self.split_worker = threading.Thread(
+            target=self._mix_split_worker,
+            args=(media, output_dir),
+            daemon=True,
+        )
+        self.split_worker.start()
+
+    def _mix_split_worker(self, media: Path, output_dir: Path) -> None:
+        try:
+            result = separate_lead_backing(
+                media, output_dir,
+                progress=lambda line: self.app.emit("audio_log", line),
+                percent=lambda value: self.app.emit("mix_split_progress", value),
+                cancel=self.split_cancel_event.is_set,
+            )
+        except JobCancelled:
+            self.app.emit("mix_split_done", (None, None))
+        except Exception as exc:
+            self.app.emit("mix_split_done", (None, str(exc)))
+        else:
+            self.app.emit("mix_split_done", (
+                (str(result.lead), str(result.backing), str(result.instrumental)),
+                None,
+            ))
+
+    def _on_mix_split_progress(self, payload) -> None:
+        try:
+            value = max(0, min(100, int(payload)))
+        except (TypeError, ValueError):
+            return
+        try:
+            self.mix_progress.configure(value=value)
+            self.mix_progress_label.configure(
+                text=t("mix_split_percent", percent=value)
+            )
+        except Exception:
+            pass
+
+    def _mix_progress_hide(self) -> None:
+        try:
+            self.mix_progress.pack_forget()
+            self.mix_progress_label.pack_forget()
+        except Exception:
+            pass
+
+    def _on_mix_split_done(self, payload) -> None:
+        try:
+            paths, error = payload
+        except (TypeError, ValueError):
+            paths, error = None, "resultado inválido"
+        try:
+            self.mix_split_button.configure(state="normal")
+        except Exception:
+            pass
+        self.mix_cancel_button.pack_forget()
+        if error is not None:
+            self._mix_progress_hide()
+            self._audio_notify(t("mix_failed", exc=error))
+            return
+        if paths is None:
+            self._mix_progress_hide()
+            self._audio_notify(t("cancelled"))
+            return
+        self.mix_progress.configure(value=100)
+        self.mix_progress_label.configure(text=t("mix_split_percent", percent=100))
+        self.parent.after(2000, self._mix_progress_hide)
+        lead, backing, instrumental = (Path(path) for path in paths)
+        for role, path in (
+            ("voz1", lead), ("coro", backing), ("instrumental", instrumental),
+        ):
+            existing = next(
+                (row for row in self.mix_rows
+                 if Path(row["file"]).resolve() == path.resolve()),
+                None,
+            )
+            if existing is None:
+                self.mix_rows.append({
+                    "file": str(path),
+                    "role": role,
+                    "gain_db": 0.0,
+                    "mute": False,
+                    "solo": False,
+                    "normalize": False,
+                })
+            else:
+                existing["role"] = role
+        self._mix_refresh()
+        self._mix_save(silent=True)
+        self._audio_notify(t("mix_split_done"))
+
+    def _mix_worker(self, rows: list[dict], output: Path, semitones: int) -> None:
+        stems = [
+            Stem(
+                path=Path(row["file"]),
+                role=str(row.get("role") or "outro"),
+                gain_db=float(row.get("gain_db") or 0.0),
+                mute=bool(row.get("mute")),
+                solo=bool(row.get("solo")),
+                normalize=bool(row.get("normalize")),
+            )
+            for row in rows
+        ]
+        try:
+            result = mix_stems(
+                stems, output, semitones=semitones,
+                progress=lambda line: self.app.emit("audio_log", line),
+                cancel=self.mix_cancel_event.is_set,
+            )
+        except JobCancelled:
+            self.app.emit("mix_done", (None, None))
+        except Exception as exc:
+            self.app.emit("mix_done", (None, str(exc)))
+        else:
+            self.app.emit("mix_done", (str(result), None))
+
+    def _on_mix_done(self, payload) -> None:
+        """Evento entregue na thread da GUI pelo pump da casca."""
+        try:
+            output, error = payload
+        except (TypeError, ValueError):
+            output, error = None, "resultado inválido"
+        self._mix_finished(
+            Path(output) if output else None,
+            error,
+        )
+
+    def _mix_finished(self, output: Path | None, error) -> None:
+        self.mix_cancel_button.pack_forget()
+        try:
+            self.mix_export_button.configure(state="normal")
+        except Exception:
+            pass
+        if error is not None:
+            self._audio_notify(t("mix_failed", exc=error))
+        elif output is None:
+            self._audio_notify(t("cancelled"))
+        else:
+            self._audio_notify(t("mix_done", path=output))
+
+    def _mix_cancel(self) -> None:
+        self.mix_cancel_event.set()
+        self.split_cancel_event.set()
+        self._audio_notify(t("cancelled"))
 
     # ---- escala visual (somente a fonte do log) -------------------------
     def _apply_audio_font(self) -> None:
@@ -202,6 +799,20 @@ class AudioTab:
                 if widget is None or not widget.winfo_exists():
                     continue
                 widget.configure(text=t(key))
+            except Exception:
+                pass
+        if hasattr(self, "mix_tree"):
+            try:
+                headings = {
+                    "file": "mix_file", "role": "mix_role", "gain": "mix_gain",
+                    "mute": "mix_mute", "solo": "mix_solo", "norm": "mix_normalize",
+                }
+                for column, key in headings.items():
+                    self.mix_tree.heading(column, text=t(key))
+                self.mix_role_box.configure(
+                    values=[self._mix_role_display(role) for role in ROLES]
+                )
+                self._mix_refresh(self._mix_selected)
             except Exception:
                 pass
 

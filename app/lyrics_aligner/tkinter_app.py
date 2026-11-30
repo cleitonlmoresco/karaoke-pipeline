@@ -564,6 +564,8 @@ class VilmTkApp:
             ("batch_status", "_on_batch_status"),
             ("qc", "_on_qc"),
             ("batch_done", "_on_batch_done"),
+            ("publish_done", "_on_publish_done"),
+            ("publish_failed", "_on_publish_failed"),
         ):
             handler = getattr(tab, method, None)
             if callable(handler):
@@ -587,8 +589,17 @@ class VilmTkApp:
         if self.audio_tab is None:
             from .tk_audio_tab import AudioTab
 
-            self.audio_tab = AudioTab(self, self.tab_audio)
+            self._audio_scroll = ScrollableFrame(self.tab_audio)
+            self.audio_scroll = self._audio_scroll
+            self.audio_scroll.pack(fill=tk.BOTH, expand=True)
+            self.audio_tab = AudioTab(self, self.audio_scroll.inner)
             self._bind_audio_events()
+            active = self.project_context.active_dir
+            if active is not None:
+                try:
+                    self.audio_tab.load_project_stems(active)
+                except Exception:
+                    pass
         return self.audio_tab
 
     def _bind_audio_events(self) -> None:
@@ -598,6 +609,9 @@ class VilmTkApp:
         self.on("audio_log", tab._audio_append_log)
         self.on("audio_done", self._on_audio_done)
         self.on("audio_cancelled", self._on_audio_cancelled)
+        self.on("mix_done", tab._on_mix_done)
+        self.on("mix_split_done", tab._on_mix_split_done)
+        self.on("mix_split_progress", tab._on_mix_split_progress)
         self._audio_events_bound = True
 
     def _on_audio_done(self, payload) -> None:
@@ -1056,6 +1070,11 @@ class VilmTkApp:
         if self.production_tab is not None:
             try:
                 self.production_tab.load_project_defaults(info.path)
+            except Exception:
+                pass
+        if self.audio_tab is not None:
+            try:
+                self.audio_tab.load_project_stems(info.path)
             except Exception:
                 pass
 

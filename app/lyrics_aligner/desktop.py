@@ -782,6 +782,10 @@ class DesktopApp:
                     self.production_tab._on_qc(payload)
                 elif kind == "batch_done":
                     self.production_tab._on_batch_done(payload)
+                elif kind == "publish_done":
+                    self.production_tab._on_publish_done(payload)
+                elif kind == "publish_failed":
+                    self.production_tab._on_publish_failed(payload)
                 elif kind == "audio_log":
                     self._audio_append_log(str(payload))
                 elif kind == "audio_done":

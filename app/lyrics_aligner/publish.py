@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +17,8 @@ from .burn_lock import burn_guard
 from .models import Cue
 from .pipeline import align_to_srt
 from .subtitles import AssStyle, render_ass, validate_ass_style
+
+TOOLS = Path(__file__).resolve().parents[2] / "tools"
 
 
 _ALIGNMENT_MANIFEST_KEYS = (
@@ -43,6 +48,28 @@ class PublishResult:
     manifest_path: Path
     video_path: Path | None
     cues: tuple[Cue, ...]
+
+
+@contextmanager
+def atomic_mp4_path(final: str | Path) -> Iterator[Path]:
+    """Grava em arquivo temporario no mesmo diretorio e promove com ``os.replace``.
+
+    Garante que um MP4 final nunca seja deixado parcial/corrompido: em caso de
+    falha o temporario e removido e o arquivo final anterior permanece intacto.
+    """
+    final = Path(final)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    tmp = final.with_name(f".{final.stem}.{os.getpid()}.{time.time_ns()}.tmp{final.suffix}")
+    try:
+        yield tmp
+        if not tmp.is_file() or tmp.stat().st_size == 0:
+            raise RuntimeError(f"Saida atomica nao gerou arquivo valido: {final.name}")
+        os.replace(tmp, final)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def default_output_dir(media_path: str | Path) -> Path:
@@ -216,69 +243,69 @@ def burn_subtitles(
         raise FileNotFoundError(ass_path)
     if output_path == video_path:
         raise ValueError("The burned output must not overwrite the source video")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_path = find_ffmpeg(ffmpeg)
-    command = build_burn_command(
-        ffmpeg_path,
-        video_path,
-        ass_path.name,
-        output_path,
-        preset=preset,
-        crf=crf,
-        width=width,
-        height=height,
-        pad_color=pad_color,
-        fps=fps,
-    )
     report = progress or (lambda _message: None)
     report(f"Rendering final video with FFmpeg ({preset}, CRF {crf})…")
-    completed = subprocess.run(
-        command,
-        cwd=ass_path.parent,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip()
-        if "memory" in detail.casefold() or "memória" in detail.casefold():
-            report("Pouca memória: tentando novamente em modo econômico…")
-            retry_command = build_burn_command(
-                ffmpeg_path,
-                video_path,
-                ass_path.name,
-                output_path,
-                preset="veryfast",
-                crf=crf,
-                width=width,
-                height=height,
-                pad_color=pad_color,
-                fps=fps,
-                threads=1,
-            )
-            retry = subprocess.run(
-                retry_command,
-                cwd=ass_path.parent,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            if retry.returncode == 0:
-                completed = retry
-            else:
-                detail += " | nova tentativa: " + (
-                    retry.stderr.strip() or retry.stdout.strip()
-                )
+    with atomic_mp4_path(output_path) as tmp_output:
+        command = build_burn_command(
+            ffmpeg_path,
+            video_path,
+            ass_path.name,
+            tmp_output,
+            preset=preset,
+            crf=crf,
+            width=width,
+            height=height,
+            pad_color=pad_color,
+            fps=fps,
+        )
+        completed = subprocess.run(
+            command,
+            cwd=ass_path.parent,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         if completed.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg failed with exit code {completed.returncode}: {detail}"
-            )
-    if not output_path.is_file() or output_path.stat().st_size == 0:
-        raise RuntimeError("FFmpeg finished without creating a valid video file")
+            detail = completed.stderr.strip() or completed.stdout.strip()
+            if "memory" in detail.casefold() or "mem?ria" in detail.casefold():
+                report("Pouca memória: tentando novamente em modo econômico…")
+                retry_command = build_burn_command(
+                    ffmpeg_path,
+                    video_path,
+                    ass_path.name,
+                    tmp_output,
+                    preset="veryfast",
+                    crf=crf,
+                    width=width,
+                    height=height,
+                    pad_color=pad_color,
+                    fps=fps,
+                    threads=1,
+                )
+                retry = subprocess.run(
+                    retry_command,
+                    cwd=ass_path.parent,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                if retry.returncode == 0:
+                    completed = retry
+                else:
+                    detail += " | nova tentativa: " + (
+                        retry.stderr.strip() or retry.stdout.strip()
+                    )
+            if completed.returncode != 0:
+                raise RuntimeError(
+                    f"FFmpeg failed with exit code {completed.returncode}: {detail}"
+                )
+        if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
+            raise RuntimeError("FFmpeg finished without creating a valid video file")
     return output_path
 
 
@@ -335,6 +362,208 @@ def write_manifest(path: str | Path, payload: Mapping[str, Any]) -> Path:
         encoding="utf-8",
     )
     return path
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _find_ffprobe(ffprobe: str | Path | None = None) -> Path | None:
+    if ffprobe is not None:
+        candidate = Path(ffprobe)
+        if candidate.is_file():
+            return candidate
+        found = shutil.which(str(ffprobe))
+        return Path(found) if found else None
+    bundled = TOOLS / ("ffprobe.exe" if os.name == "nt" else "ffprobe")
+    if bundled.is_file():
+        return bundled
+    try:
+        ffmpeg = find_ffmpeg()
+    except FileNotFoundError:
+        ffmpeg = None
+    if ffmpeg is not None:
+        sibling = ffmpeg.with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        if sibling.is_file():
+            return sibling
+    found = shutil.which("ffprobe")
+    return Path(found) if found else None
+
+
+def _probe_media(path: Path, ffprobe: Path | None) -> dict[str, Any]:
+    if ffprobe is None:
+        return {}
+    try:
+        completed = subprocess.run(
+            [str(ffprobe), "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,width,height,avg_frame_rate"
+             ":stream_disposition=attached_pic",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False,
+        )
+        if completed.returncode != 0:
+            return {}
+        data = json.loads(completed.stdout or "{}")
+    except (OSError, ValueError):
+        return {}
+    info: dict[str, Any] = {}
+    try:
+        info["duration"] = round(float(data.get("format", {}).get("duration", 0)), 3)
+    except (TypeError, ValueError):
+        pass
+    for stream in data.get("streams", []):
+        if stream.get("codec_type") not in (None, "video"):
+            continue
+        if (stream.get("disposition") or {}).get("attached_pic"):
+            continue
+        if stream.get("width") and stream.get("height"):
+            info["width"] = int(stream["width"])
+            info["height"] = int(stream["height"])
+            rate = str(stream.get("avg_frame_rate", ""))
+            if "/" in rate:
+                num, den = rate.split("/", 1)
+                try:
+                    info["fps"] = round(float(num) / float(den), 3) if float(den) else None
+                except ValueError:
+                    pass
+            break
+    return info
+
+
+def _copy_verified(source: Path, target: Path) -> None:
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        shutil.copy2(source, tmp)
+        if _sha256(tmp) != _sha256(source):
+            raise RuntimeError(f"Checksum divergente ao copiar {source.name}.")
+        os.replace(tmp, target)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def publish_outputs(
+    outputs: Sequence[str | Path],
+    destination: str | Path,
+    *,
+    profile: str | None = None,
+    origin: str | Path | None = None,
+    overwrite: bool = True,
+    backup: bool = False,
+    dry_run: bool = False,
+    ffprobe: str | Path | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Publica MP4s aprovados com manifesto, SHA-256 e verificacao no destino.
+
+    Sobrescreve por padrao (decisao do PO). Cada arquivo e copiado para um
+    temporario, conferido por hash e promovido com ``os.replace``; falha em um
+    arquivo nao deixa copia parcial. ``dry_run`` apenas monta o manifesto.
+    """
+    destination = Path(destination).expanduser()
+    report = progress or (lambda _message: None)
+    probe = _find_ffprobe(ffprobe)
+    created = (
+        datetime.now(timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    entries: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    seen: set[str] = set()
+    seen_names: set[str] = set()
+    for raw in outputs:
+        source = Path(raw)
+        if source.suffix.lower() != ".mp4":
+            warnings.append(f"Ignorado (nao MP4): {source}")
+            continue
+        try:
+            key = str(source.resolve())
+        except OSError:
+            key = str(source)
+        if key in seen:
+            continue
+        seen.add(key)
+        if source.name in seen_names:
+            warnings.append(f"Duplicado por nome ignorado: {source.name}")
+            continue
+        seen_names.add(source.name)
+        if not source.is_file():
+            warnings.append(f"Arquivo ausente: {source}")
+            continue
+        target = destination / source.name
+        replaced = target.exists()
+        if replaced and not overwrite:
+            warnings.append(f"Existente preservado (sobrescrever desligado): {target.name}")
+            continue
+        entry: dict[str, Any] = {
+            "name": source.name,
+            "source": str(source.resolve()),
+            "bytes": source.stat().st_size,
+            "sha256": _sha256(source),
+            "replaced": bool(replaced),
+            "backup": None,
+        }
+        entry.update(_probe_media(source, probe))
+        if dry_run:
+            entries.append(entry)
+            continue
+        destination.mkdir(parents=True, exist_ok=True)
+        if replaced and backup:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            backup_dir = destination / "_backup" / stamp
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / source.name
+            shutil.copy2(target, backup_path)
+            entry["backup"] = str(backup_path)
+        report(f"Publicando {source.name}...")
+        _copy_verified(source, target)
+        entries.append(entry)
+    manifest = {
+        "schema": "vilm-publish/1",
+        "created_at": created,
+        "profile": profile,
+        "origin": str(Path(origin).resolve()) if origin else None,
+        "destination": str(destination),
+        "dry_run": bool(dry_run),
+        "overwrite": bool(overwrite),
+        "files": entries,
+        "warnings": warnings,
+    }
+    manifest_path: Path | None = None
+    if not dry_run:
+        destination.mkdir(parents=True, exist_ok=True)
+        manifest_path = destination / (
+            f"publicacao_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.json"
+        )
+        tmp = manifest_path.with_name(
+            f".{manifest_path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        )
+        try:
+            tmp.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, manifest_path)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return {
+        "manifest": manifest,
+        "manifest_path": manifest_path,
+        "published": len(entries),
+        "warnings": warnings,
+    }
 
 
 def publish(
