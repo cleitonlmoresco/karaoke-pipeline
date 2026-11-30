@@ -59,6 +59,9 @@ def _infer_mix_role(path: Path) -> str:
         return "coro"
     if "instrumental" in name or "playback" in name or "base" in name:
         return "instrumental"
+    # "voz-principal", "lead vocal", "vocal principal" e "voz" generico.
+    if "principal" in name or "lead" in name or "voz" in name or "vocal" in name:
+        return "voz1"
     return "outro"
 
 
@@ -109,6 +112,8 @@ class AudioTab:
         self.audio_cancel_event = threading.Event()
         self._audio_pending_playback: Path | None = None
         self._audio_pending_output: Path | None = None
+        self._audio_pending_scan = False
+        self._mix_split_source: Path | None = None
         self._mix_preview_file: Path | None = None
         self._mix_preview_cancel = threading.Event()
         self.mix_rows: list[dict] = []
@@ -154,11 +159,19 @@ class AudioTab:
         arow2 = ttk.Frame(audio_frame)
         arow2.pack(fill=X, pady=(6, 0))
         self._button(arow2, "instrumental_button", self._audio_instrumental).pack(side=LEFT)
+        self._button(arow2, "split_voices_button", self._mix_split).pack(
+            side=LEFT, padx=4)
         self._button(arow2, "reduce_noise", self._audio_denoise).pack(side=LEFT, padx=4)
         self._button(arow2, "normalize_enhance", self._audio_enhance).pack(side=LEFT)
         self._register_text(
             ttk.Label(arow2, text=t("audio_prep_hint")), "audio_prep_hint"
         ).pack(side=LEFT, padx=(14, 0))
+        voices_hint = ttk.Label(
+            audio_frame, text=t("audio_prep_voices_hint"),
+            wraplength=900, justify="left",
+        )
+        self._register_text(voices_hint, "audio_prep_voices_hint")
+        voices_hint.pack(anchor="w", pady=(4, 0))
 
         # Campos editaveis: valores padrao ficam em _audio_defaults() e nunca
         # sao gravados em profiles.json.
@@ -589,25 +602,64 @@ class AudioTab:
             existing.add(key)
         self._mix_refresh(len(self.mix_rows) - 1 if self.mix_rows else None)
 
-    def _mix_detect(self) -> None:
-        project = self._mix_project_dir()
+    @staticmethod
+    def _mix_file_key(path: Path) -> str:
+        try:
+            return str(path.resolve())
+        except OSError:
+            return str(path)
+
+    @staticmethod
+    def _mix_audio_files(folder: Path) -> list[Path]:
+        if not folder.is_dir():
+            return []
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            return []
+        return [
+            path for path in entries
+            if path.is_file() and path.suffix.casefold() in _MIX_AUDIO_EXTS
+        ]
+
+    def _mix_scan_candidates(self, project: Path, *,
+                             wide: bool = False) -> list[Path]:
+        """Faixas disponiveis no projeto.
+
+        Pastas dedicadas de stems tem prioridade. Fora delas, so entram
+        arquivos com cara de pista separada (voz, coro, instrumental):
+        versoes completas (analise, limpo, melhorado) dobrariam o audio.
+        ``wide`` inclui a raiz/midia apenas na deteccao explicita.
+        """
+        dedicated: list[Path] = []
+        for folder in (project / "midia" / "stems", project / "stems"):
+            dedicated.extend(self._mix_audio_files(folder))
+        if dedicated:
+            return dedicated
+        folders = [project / "audio", project / "trabalho" / "audio"]
+        if wide:
+            folders.extend((project / "midia", project))
+        found: list[Path] = []
+        for folder in folders:
+            found.extend(
+                path for path in self._mix_audio_files(folder)
+                if _infer_mix_role(path) != "outro"
+            )
+        return found
+
+    def _mix_autoload(self, project: Path | None = None, *,
+                      notify: bool = False, wide: bool = False) -> int:
+        """Adiciona ao mixer as faixas que ainda nao estao na tabela."""
+        project = project or self._mix_project_dir()
         if project is None:
-            self._audio_notify(t("mix_no_project"))
-            return
-        existing = {str(Path(row["file"]).resolve()) for row in self.mix_rows}
-        candidates: list[Path] = []
-        for folder in (project, project / "midia", project / "stems", project / "audio"):
-            if folder.is_dir():
-                candidates.extend(
-                    path for path in folder.iterdir()
-                    if path.is_file() and path.suffix.casefold() in _MIX_AUDIO_EXTS
-                )
+            if notify:
+                self._audio_notify(t("mix_no_project"))
+            return 0
+        existing = {self._mix_file_key(Path(row["file"]))
+                    for row in self.mix_rows}
         added = 0
-        for path in sorted(candidates):
-            try:
-                key = str(path.resolve())
-            except OSError:
-                key = str(path)
+        for path in self._mix_scan_candidates(project, wide=wide):
+            key = self._mix_file_key(path)
             if key in existing:
                 continue
             self.mix_rows.append({
@@ -620,8 +672,33 @@ class AudioTab:
             })
             existing.add(key)
             added += 1
-        self._mix_refresh()
-        self._audio_notify(t("mix_detected", n=added))
+        if added:
+            self._mix_refresh(len(self.mix_rows) - 1)
+            self._mix_save(silent=True)
+        if notify:
+            if added:
+                self._audio_notify(t("mix_detected", n=added))
+            elif self.mix_rows:
+                self._audio_notify(
+                    t("mix_detected_none", n=len(self.mix_rows))
+                )
+            else:
+                self._audio_notify(t("mix_detected_empty"))
+        return added
+
+    def _mix_reveal(self) -> None:
+        """Rola a aba Audio ate a tabela para o resultado ficar visivel."""
+        scroll = getattr(self.app, "audio_scroll", None)
+        frame = getattr(self, "mix_frame", None)
+        if scroll is None or frame is None:
+            return
+        try:
+            self.parent.after_idle(lambda: scroll.scroll_to_widget(frame))
+        except Exception:
+            pass
+
+    def _mix_detect(self) -> None:
+        self._mix_autoload(notify=True, wide=True)
 
     def _mix_remove(self) -> None:
         selection = self.mix_tree.selection()
@@ -711,6 +788,8 @@ class AudioTab:
                 path = Path(str(name))
                 if not path.is_absolute():
                     path = project / path
+                if not path.is_file():
+                    continue
                 rows.append({
                     "file": str(path),
                     "role": str(item.get("role") or _infer_mix_role(path)),
@@ -727,6 +806,10 @@ class AudioTab:
             self.mix_pitch_var.set("0")
         self.mix_format_var.set(str(meta.get("stems_format") or "wav"))
         self._mix_refresh()
+        if not self.mix_rows:
+            # Mapa ausente ou so com caminhos mortos: aproveita stems que
+            # existam na pasta do projeto (ex.: separados fora do app).
+            self._mix_autoload(project, notify=False)
 
     def _mix_export(self) -> None:
         if not self.mix_rows:
@@ -801,6 +884,7 @@ class AudioTab:
             ),
         ):
             return
+        self._mix_split_source = media
         self.mix_split_button.configure(state="disabled")
         self.mix_cancel_button.pack(side=LEFT, padx=(6, 0))
         self.split_cancel_event.clear()
@@ -855,6 +939,8 @@ class AudioTab:
             pass
 
     def _on_mix_split_done(self, payload) -> None:
+        source = self._mix_split_source
+        self._mix_split_source = None
         try:
             paths, error = payload
         except (TypeError, ValueError):
@@ -895,9 +981,27 @@ class AudioTab:
                 })
             else:
                 existing["role"] = role
+        # A midia completa que foi separada deixa de tocar junto com as
+        # pistas (evita audio dobrado); so remove se ainda for "outro".
+        replaced = False
+        if source is not None:
+            source_key = self._mix_file_key(source)
+            kept: list[dict] = []
+            for row in self.mix_rows:
+                row_key = self._mix_file_key(Path(row["file"]))
+                if (
+                    row_key == source_key
+                    and str(row.get("role") or "outro") == "outro"
+                ):
+                    replaced = True
+                    continue
+                kept.append(row)
+            self.mix_rows = kept
         self._mix_refresh()
         self._mix_save(silent=True)
-        self._audio_notify(t("mix_split_done"))
+        self._audio_notify(
+            t("mix_split_done_replaced") if replaced else t("mix_split_done")
+        )
 
     def _mix_worker(self, rows: list[dict], output: Path, semitones: int) -> None:
         stems = [
@@ -1094,11 +1198,13 @@ class AudioTab:
             # Cancelamento explicito nao e erro: sem messagebox.
             self._audio_pending_playback = None
             self._audio_pending_output = None
+            self._audio_pending_scan = False
             self.app.emit("audio_cancelled", None)
             return
         except Exception as exc:
             self._audio_pending_playback = None
             self._audio_pending_output = None
+            self._audio_pending_scan = False
             collected.append(str(exc))
         self.app.emit("audio_done", "".join(collected)[-4000:])
 
@@ -1133,6 +1239,32 @@ class AudioTab:
                 pass
         if not self.app.busy_any() and not self.app.production_busy():
             self.app.set_status(t("ready") if status is None else status)
+        scan = self._audio_pending_scan
+        self._audio_pending_scan = False
+        if scan:
+            self._after_analysis()
+
+    def _after_analysis(self) -> None:
+        """Depois de analisar: mostra as faixas existentes no mixer."""
+        added = self._mix_autoload(notify=False)
+        if added:
+            self._audio_notify(t("audio_analyzed_tracks", n=added))
+            self._mix_reveal()
+            return
+        if self.mix_rows:
+            self._audio_notify(
+                t("audio_analyzed_existing", n=len(self.mix_rows))
+            )
+            return
+        # Sem stems no projeto: deixa a midia analisada como faixa unica,
+        # para a tabela nao ficar vazia e o ganho ja poder ser ajustado.
+        value = self.audio_media.get().strip()
+        media = Path(value) if value else None
+        if media is not None and media.is_file() and self._add_mix_file(media):
+            self._audio_notify(t("audio_analyzed_single"))
+            self._mix_reveal()
+            return
+        self._audio_notify(t("audio_analyzed_none"))
 
     def _audio_cancel(self) -> None:
         self.audio_cancel_event.set()
@@ -1231,6 +1363,9 @@ class AudioTab:
         command = [str(media), "-o", str(output)]
         if work is not None:
             command.extend(("--work", str(work)))
+        # O CLI com --analyze so imprime o JSON (nao grava WAV). Ao terminar,
+        # carregamos no mixer as pistas que o projeto ja tiver.
+        self._audio_pending_scan = True
         self._audio_start(self._audio_command([*command, *flags]))
 
     def _audio_instrumental(self) -> None:
