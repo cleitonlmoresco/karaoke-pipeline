@@ -612,6 +612,7 @@ class VilmTkApp:
         self.on("mix_done", tab._on_mix_done)
         self.on("mix_split_done", tab._on_mix_split_done)
         self.on("mix_split_progress", tab._on_mix_split_progress)
+        self.on("mix_preview_done", tab._on_mix_preview_done)
         self._audio_events_bound = True
 
     def _on_audio_done(self, payload) -> None:

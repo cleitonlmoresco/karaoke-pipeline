@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import threading
 import weakref
 from pathlib import Path
@@ -107,6 +108,9 @@ class AudioTab:
         self.audio_worker: threading.Thread | None = None
         self.audio_cancel_event = threading.Event()
         self._audio_pending_playback: Path | None = None
+        self._audio_pending_output: Path | None = None
+        self._mix_preview_file: Path | None = None
+        self._mix_preview_cancel = threading.Event()
         self.mix_rows: list[dict] = []
         self.mix_worker: threading.Thread | None = None
         self.mix_cancel_event = threading.Event()
@@ -230,6 +234,7 @@ class AudioTab:
         self.mix_tree.pack(side=LEFT, fill=BOTH, expand=True)
         scroll.pack(side=RIGHT, fill=Y)
         self.mix_tree.bind("<<TreeviewSelect>>", self._mix_on_select)
+        self.mix_tree.bind("<Double-1>", self._mix_double_click)
 
         edit = ttk.Frame(frame)
         edit.pack(fill=X, pady=(6, 0))
@@ -258,6 +263,12 @@ class AudioTab:
                 ttk.Checkbutton(edit, text=t(key), variable=var), key
             ).pack(side=LEFT, padx=(8, 0))
         self._button(edit, "mix_apply", self._mix_apply).pack(side=LEFT, padx=(10, 0))
+        self._button(
+            edit, "mix_gain_minus", lambda: self._mix_nudge(-0.5)
+        ).pack(side=LEFT, padx=(6, 0))
+        self._button(
+            edit, "mix_gain_plus", lambda: self._mix_nudge(0.5)
+        ).pack(side=LEFT, padx=(2, 0))
 
         actions = ttk.Frame(frame)
         actions.pack(fill=X, pady=(6, 0))
@@ -297,6 +308,15 @@ class AudioTab:
             ttk.Label(tone, text=t("mix_hint")), "mix_hint"
         ).pack(side=LEFT, padx=(14, 0))
 
+        preview_row = ttk.Frame(frame)
+        preview_row.pack(fill=X, pady=(6, 0))
+        self.mix_preview_button = self._button(
+            preview_row, "mix_preview", self._mix_preview
+        )
+        self.mix_preview_button.pack(side=LEFT)
+        self.mix_stop_button = self._button(
+            preview_row, "mix_preview_stop", self._mix_stop_preview
+        )
         self.mix_progress = ttk.Progressbar(
             frame, mode="determinate", maximum=100, length=260,
         )
@@ -370,6 +390,174 @@ class AudioTab:
         row["solo"] = bool(self.mix_solo_var.get())
         row["normalize"] = bool(self.mix_normalize_var.get())
         self._mix_refresh(self._mix_selected)
+
+    def _add_mix_file(self, path: Path, role: str | None = None) -> bool:
+        """Adiciona um arquivo ao mixer, sem duplicar."""
+        try:
+            key = str(Path(path).resolve())
+        except OSError:
+            key = str(path)
+        for row in self.mix_rows:
+            try:
+                if str(Path(row["file"]).resolve()) == key:
+                    return False
+            except OSError:
+                pass
+        self.mix_rows.append({
+            "file": str(path),
+            "role": role or _infer_mix_role(Path(path)),
+            "gain_db": 0.0,
+            "mute": False,
+            "solo": False,
+            "normalize": False,
+        })
+        self._mix_refresh(len(self.mix_rows) - 1)
+        self._mix_save(silent=True)
+        return True
+
+    def _mix_nudge(self, delta: float) -> None:
+        if self._mix_selected is None or not 0 <= self._mix_selected < len(self.mix_rows):
+            self._audio_notify(t("mix_select"))
+            return
+        row = self.mix_rows[self._mix_selected]
+        gain = max(-60.0, min(12.0, float(row.get("gain_db") or 0.0) + delta))
+        row["gain_db"] = gain
+        self.mix_gain_var.set(f"{gain:.1f}")
+        self._mix_refresh(self._mix_selected)
+        self._mix_save(silent=True)
+
+    def _mix_double_click(self, event) -> None:
+        if self.mix_tree.identify_region(event.x, event.y) != "cell":
+            return
+        if self.mix_tree.identify_column(event.x) != "#3":
+            return
+        iid = self.mix_tree.identify_row(event.y)
+        if not iid:
+            return
+        try:
+            index = int(iid)
+            row = self.mix_rows[index]
+        except (ValueError, IndexError):
+            return
+        import tkinter.simpledialog as sd
+        value = sd.askstring(
+            t("mix_gain"),
+            t("mix_gain"),
+            initialvalue=f"{float(row.get('gain_db') or 0):.1f}",
+            parent=self.parent,
+        )
+        if value is None:
+            return
+        try:
+            gain = float(str(value).replace(",", "."))
+        except ValueError:
+            self._audio_notify(t("mix_invalid_gain"))
+            return
+        if not -60.0 <= gain <= 12.0:
+            self._audio_notify(t("mix_invalid_gain"))
+            return
+        row["gain_db"] = gain
+        self._mix_refresh(index)
+        self._mix_save(silent=True)
+
+    def _mix_preview(self) -> None:
+        if not self.mix_rows:
+            self._audio_notify(t("mix_no_tracks"))
+            return
+        if self.mix_worker is not None and self.mix_worker.is_alive():
+            self._audio_notify(t("mix_processing"))
+            return
+        try:
+            semitones = int(float(self.mix_pitch_var.get().replace(",", ".")))
+        except ValueError:
+            semitones = 0
+        rows = [dict(row) for row in self.mix_rows]
+        output = Path(tempfile.gettempdir()) / "vilm_mix_preview.wav"
+        self._mix_preview_cancel.clear()
+        self.mix_preview_button.configure(state="disabled")
+        self._audio_notify(t("mix_processing"))
+        self.mix_worker = threading.Thread(
+            target=self._mix_preview_worker,
+            args=(rows, output, semitones),
+            daemon=True,
+        )
+        self.mix_worker.start()
+
+    def _mix_preview_worker(self, rows: list[dict], output: Path, semitones: int) -> None:
+        stems = [
+            Stem(
+                path=Path(row["file"]),
+                role=str(row.get("role") or "outro"),
+                gain_db=float(row.get("gain_db") or 0.0),
+                mute=bool(row.get("mute")),
+                solo=bool(row.get("solo")),
+                normalize=bool(row.get("normalize")),
+            )
+            for row in rows
+        ]
+        try:
+            result = mix_stems(
+                stems, output, semitones=semitones,
+                progress=lambda line: self.app.emit("audio_log", line),
+                cancel=self._mix_preview_cancel.is_set,
+            )
+        except JobCancelled:
+            self.app.emit("mix_preview_done", (None, None))
+        except Exception as exc:
+            self.app.emit("mix_preview_done", (None, str(exc)))
+        else:
+            self.app.emit("mix_preview_done", (str(result), None))
+
+    def _on_mix_preview_done(self, payload) -> None:
+        try:
+            path, error = payload
+        except (TypeError, ValueError):
+            path, error = None, "resultado inválido"
+        try:
+            self.mix_preview_button.configure(state="normal")
+        except Exception:
+            pass
+        if error is not None:
+            self._audio_notify(t("mix_preview_failed", exc=error))
+            return
+        if path is None:
+            self._audio_notify(t("cancelled"))
+            return
+        self._mix_stop_preview()
+        try:
+            import winsound
+        except ImportError:
+            self._audio_notify(t("mix_preview_failed", exc="winsound indisponível"))
+            return
+        try:
+            winsound.PlaySound(
+                path, winsound.SND_FILENAME | winsound.SND_ASYNC
+            )
+        except Exception as exc:
+            self._audio_notify(t("mix_preview_failed", exc=exc))
+            return
+        self._mix_preview_file = Path(path)
+        self.mix_stop_button.pack(side=LEFT, padx=(6, 0))
+        self._audio_notify(t("mix_previewing"))
+
+    def _mix_stop_preview(self) -> None:
+        try:
+            import winsound
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+        self._mix_preview_cancel.set()
+        pending = self._mix_preview_file
+        self._mix_preview_file = None
+        if pending is not None:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            self.mix_stop_button.pack_forget()
+        except Exception:
+            pass
 
     def _mix_add(self) -> None:
         files = filedialog.askopenfilenames(
@@ -901,10 +1089,12 @@ class AudioTab:
         except JobCancelled:
             # Cancelamento explicito nao e erro: sem messagebox.
             self._audio_pending_playback = None
+            self._audio_pending_output = None
             self.app.emit("audio_cancelled", None)
             return
         except Exception as exc:
             self._audio_pending_playback = None
+            self._audio_pending_output = None
             collected.append(str(exc))
         self.app.emit("audio_done", "".join(collected)[-4000:])
 
@@ -918,6 +1108,10 @@ class AudioTab:
         self.audio_progress.stop()
         self.audio_progress.pack_forget()
         self.audio_cancel_button.pack_forget()
+        generated = self._audio_pending_output
+        self._audio_pending_output = None
+        if generated is not None and Path(generated).is_file():
+            self._add_mix_file(Path(generated))
         pending = self._audio_pending_playback
         self._audio_pending_playback = None
         if pending is not None and Path(pending).is_file():
@@ -1021,6 +1215,7 @@ class AudioTab:
         if work is not None:
             command.extend(("--work", str(work)))
         self._audio_pending_playback = output if adopt_playback else None
+        self._audio_pending_output = output
         self._audio_start(self._audio_command([*command, *flags]))
 
     def _audio_analyze(self) -> None:
